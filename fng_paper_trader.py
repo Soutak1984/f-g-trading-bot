@@ -18,8 +18,8 @@ import threading
 
 # ==================== CONFIG ====================
 STATE_FILE = Path("fng_bot_state.json")
-TELEGRAM_TOKEN = "548515637:AAEzvsUOYMjO2-wMmOQUPgjDwqimtUeyCuI"   # <-- change
-TELEGRAM_CHAT_ID = "406398717"            # <-- change
+TELEGRAM_TOKEN = "54851uI"   # <-- change
+TELEGRAM_CHAT_ID = "4017"            # <-- change
 API_URL = "https://api.coinybubble.com/v1/history/5min?hours=24"
 PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd"
 
