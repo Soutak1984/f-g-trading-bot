@@ -57,6 +57,7 @@ SIGNAL_THRESHOLD = 0.05
 DEFAULTS = {
     "capital": 100000.0,
     "trade_pct": 100.0,
+    "leverage": 1.0,
     "sl_pct": 0.1,
     "tp_pct": 4.0,
     "enabled": True,
@@ -120,11 +121,12 @@ def send_telegram(message):
 def get_unrealized_pnl(position, market_price):
     entry = float(position["entry_price"])
     size = float(position["size_value"])
+    leverage = float(position.get("leverage", 1.0))
     if position["direction"] == "LONG":
         ret = (market_price - entry) / entry
     else:
         ret = (entry - market_price) / entry
-    return size * ret
+    return size * leverage * ret
 
 
 def send_telegram_long_message(message, max_length=3500):
@@ -225,7 +227,8 @@ def handle_telegram_command(text):
             msg = (
                 f"<b>F&amp;G Bot Status</b>\n"
                 f"Capital: {state['capital']:,.2f}\n"
-                f"Trade size: {state['trade_pct']}%\n"
+                f"Trade size: {state['trade_pct']}% of capital\n"
+                f"Leverage: {state.get('leverage', 1.0):g}x (new positions)\n"
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
@@ -252,7 +255,8 @@ def handle_telegram_command(text):
                         f"Unrealized P&amp;L: Unavailable\n"
                     )
                 msg += (
-                    f"Size: {float(pos['size_value']):,.2f}\n"
+                    f"Invested margin: {float(pos['size_value']):,.2f}\n"
+                    f"Leverage: {float(pos.get('leverage', 1.0)):g}x | Notional: {float(pos['size_value']) * float(pos.get('leverage', 1.0)):,.2f}\n"
                     f"SL price: ${float(pos['sl_price']):,.2f}\n"
                     f"TP price: ${float(pos['tp_price']):,.2f}\n"
                     f"Opened: {format_ist(pos.get('opened_at'))}"
@@ -261,7 +265,7 @@ def handle_telegram_command(text):
                 msg += "\nNo open position"
         send_telegram(msg)
 
-    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/capital") and len(parts) > 1:
+    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital") and len(parts) > 1:
         try:
             value = float(parts[1])
             if cmd == "/set_sl":
@@ -279,6 +283,11 @@ def handle_telegram_command(text):
                     raise ValueError("Trade size must be greater than 0 and at most 100")
                 state["trade_pct"] = value
                 label = f"Trade size set to {value}% of capital"
+            elif cmd == "/set_leverage":
+                if not 1 <= value <= 125:
+                    raise ValueError("Leverage must be between 1x and 125x")
+                state["leverage"] = value
+                label = f"Leverage set to {value:g}x for new positions (existing position unchanged)"
             else:
                 if value <= 0:
                     raise ValueError("Capital must be greater than zero")
@@ -347,7 +356,8 @@ def handle_telegram_command(text):
             "/summary - complete closed-trade statistics and trade history\n"
             "/set_sl 0.2 - set stop loss % of position\n"
             "/set_tp 5 - set take profit % of position\n"
-            "/set_size 50 - set trade size % of capital\n"
+            "/set_size 50 - set invested margin % of capital\n"
+            "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
             "/capital 200000 - set capital\n"
             "/start - enable new trades\n"
             "/stop - disable new trades (position monitoring continues)\n"
@@ -451,9 +461,12 @@ def get_btc_price():
 # ==================== TRADING LOGIC ====================
 def open_trade(direction, entry_price, cycle_key):
     with state_lock:
-        size_value = state["capital"] * (state["trade_pct"] / 100.0)
-        sl_fraction = state["sl_pct"] / 100.0
-        tp_fraction = state["tp_pct"] / 100.0
+        size_value = state["capital"] * (state["trade_pct"] / 100.0)  # invested margin
+        leverage = float(state.get("leverage", 1.0))
+        notional_value = size_value * leverage
+        # SL/TP are returns on invested margin; leverage scales the exposure.
+        sl_fraction = (state["sl_pct"] / 100.0) / leverage
+        tp_fraction = (state["tp_pct"] / 100.0) / leverage
 
         if direction == "LONG":
             sl_price = entry_price * (1.0 - sl_fraction)
@@ -467,6 +480,8 @@ def open_trade(direction, entry_price, cycle_key):
             "direction": direction,
             "entry_price": entry_price,
             "size_value": size_value,
+            "leverage": leverage,
+            "notional_value": notional_value,
             "sl_price": sl_price,
             "tp_price": tp_price,
             "opened_at": datetime.now(timezone.utc).isoformat(),
@@ -478,7 +493,8 @@ def open_trade(direction, entry_price, cycle_key):
         f"<b>Opened {direction}</b>\n"
         f"Signal cycle: {format_ist(cycle_key)}\n"
         f"Entry: ${entry_price:,.2f}\n"
-        f"Size: {size_value:,.2f}\n"
+        f"Invested margin: {size_value:,.2f}\n"
+        f"Leverage: {leverage:g}x | Notional: {notional_value:,.2f}\n"
         f"SL: ${sl_price:,.2f} ({state['sl_pct']}%)\n"
         f"TP: ${tp_price:,.2f} ({state['tp_pct']}%)"
     )
@@ -493,13 +509,14 @@ def close_trade(reason, exit_price):
         entry = float(pos["entry_price"])
         direction = pos["direction"]
         size = float(pos["size_value"])
+        leverage = float(pos.get("leverage", 1.0))
 
         if direction == "LONG":
             trade_return = (exit_price - entry) / entry
         else:
             trade_return = (entry - exit_price) / entry
 
-        pnl = size * trade_return
+        pnl = size * leverage * trade_return
         state["capital"] += pnl
         state["position"] = None
         state["equity_history"].append({
