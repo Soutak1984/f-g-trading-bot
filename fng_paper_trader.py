@@ -1,282 +1,438 @@
 #!/usr/bin/env python3
 """
 F&G Paper Trading Bot
-- Checks CoinyBubble every 6 hours
-- Trades based on previous F&G change
-- Fixed 100% capital (changeable)
-- SL / TP as % of position
-- Telegram notifications + control
+
+Trading lifecycle:
+- Uses completed UTC 6-hour F&G buckets (00:00, 06:00, 12:00, 18:00).
+- At each new completed bucket, closes the previous position at market (TIME),
+  then evaluates that bucket's F&G change and may open one new trade.
+- SL/TP exits are monitored continuously by REST price polling.
+- A bucket is processed only once, including after VPS restarts.
+- Telegram /status includes live BTC price and unrealized P&L.
 """
 
 import json
+import os
 import time
 import requests
-import schedule
-from datetime import datetime, timezone
-from pathlib import Path
 import threading
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
 
 # ==================== CONFIG ====================
-STATE_FILE = Path("fng_bot_state.json")
-TELEGRAM_TOKEN = "54851uI"   # <-- change
-TELEGRAM_CHAT_ID = "4017"            # <-- change
-API_URL = "https://api.coinybubble.com/v1/history/5min?hours=24"
+BASE_DIR = Path(__file__).resolve().parent
+STATE_FILE = BASE_DIR / "fng_bot_state.json"
+
+# Configure these in the systemd service environment (recommended).
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+API_URL = "https://api.coinybubble.com/v1/history/5min?hours=48"
 PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd"
 
-# Default parameters (changeable via Telegram)
+# REST polling interval. An SL/TP exit can be detected up to this many seconds
+# after the market crosses the level. This is not tick-by-tick execution.
+PRICE_CHECK_SECONDS = 60
+MAIN_LOOP_SECONDS = 10
+SIGNAL_THRESHOLD = 0.05
+
 DEFAULTS = {
     "capital": 100000.0,
-    "trade_pct": 100.0,          # % of capital per trade
-    "sl_pct": 0.1,               # stop loss % of position
-    "tp_pct": 4.0,               # take profit % of position
+    "trade_pct": 100.0,
+    "sl_pct": 0.1,
+    "tp_pct": 4.0,
     "enabled": True,
+    "carry_forward_same_direction": False,
     "last_fg_change": None,
-    "position": None,            # open position dict or None
     "last_check": None,
+    "last_processed_cycle": None,
+    "position": None,
     "equity_history": []
 }
+
+session = requests.Session()
+session.headers.update({"User-Agent": "FNG-Paper-Trader/2.0"})
+state_lock = threading.RLock()
+
 
 # ==================== STATE ====================
 def load_state():
     if STATE_FILE.exists():
-        with open(STATE_FILE) as f:
-            return {**DEFAULTS, **json.load(f)}
+        try:
+            with STATE_FILE.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            merged = DEFAULTS.copy()
+            merged.update(loaded if isinstance(loaded, dict) else {})
+            if not isinstance(merged.get("equity_history"), list):
+                merged["equity_history"] = []
+            return merged
+        except Exception as exc:
+            print("State load error:", exc)
     return DEFAULTS.copy()
 
-def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2, default=str)
+
+def save_state():
+    with state_lock:
+        tmp_file = STATE_FILE.with_suffix(".tmp")
+        with tmp_file.open("w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, default=str)
+        tmp_file.replace(STATE_FILE)
+
 
 state = load_state()
 
+
 # ==================== TELEGRAM ====================
-def send_telegram(text):
-    if not TELEGRAM_TOKEN or TELEGRAM_TOKEN.startswith("YOUR_"):
-        print("[TG]", text)
+def send_telegram(message):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[TG]", message)
         return
     try:
-        requests.post(
+        response = session.post(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"},
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"},
             timeout=10
         )
-    except Exception as e:
-        print("Telegram error:", e)
+        if not response.ok:
+            print("Telegram send error:", response.status_code, response.text[:300])
+    except Exception as exc:
+        print("Telegram error:", exc)
+
+
+def get_unrealized_pnl(position, market_price):
+    entry = float(position["entry_price"])
+    size = float(position["size_value"])
+    if position["direction"] == "LONG":
+        ret = (market_price - entry) / entry
+    else:
+        ret = (entry - market_price) / entry
+    return size * ret
+
 
 def handle_telegram_command(text):
-    """Simple command parser. Commands: /status /set_sl 0.2 /set_tp 5 /set_size 50 /capital 200000 /start /stop /reset"""
     parts = text.strip().split()
     if not parts:
         return
     cmd = parts[0].lower()
 
     if cmd == "/status":
-        pos = state.get("position")
-        msg = (
-            f"<b>Status</b>\n"
-            f"Capital: {state['capital']:,.0f}\n"
-            f"Trade size: {state['trade_pct']}%\n"
-            f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
-            f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
-            f"Last F&G chg: {state.get('last_fg_change')}\n"
-        )
-        if pos:
-            msg += (
-                f"\n<b>Open Position</b>\n"
-                f"Dir: {pos['direction']}\n"
-                f"Entry: ${pos['entry_price']:,.0f}\n"
-                f"Size: {pos['size_value']:,.0f}\n"
-                f"SL price: ${pos['sl_price']:,.0f}\n"
-                f"TP price: ${pos['tp_price']:,.0f}"
+        price = get_btc_price()
+        with state_lock:
+            pos = state.get("position")
+            msg = (
+                f"<b>F&amp;G Bot Status</b>\n"
+                f"Capital: {state['capital']:,.2f}\n"
+                f"Trade size: {state['trade_pct']}%\n"
+                f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
+                f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
+                f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
+                f"Last F&amp;G change: {state.get('last_fg_change')}\n"
+                f"Last processed UTC cycle: {state.get('last_processed_cycle') or 'Not yet'}\n"
+                f"Current BTC price: {'$' + format(price, ',.2f') if price is not None else 'Unavailable'}\n"
             )
-        else:
-            msg += "\nNo open position"
+            if pos:
+                if price is not None:
+                    unrealized = get_unrealized_pnl(pos, price)
+                    msg += (
+                        f"\n<b>Open Position</b>\n"
+                        f"Direction: {pos['direction']}\n"
+                        f"Entry: ${float(pos['entry_price']):,.2f}\n"
+                        f"Current price: ${price:,.2f}\n"
+                        f"Unrealized P&amp;L: {unrealized:+,.2f}\n"
+                    )
+                else:
+                    msg += (
+                        f"\n<b>Open Position</b>\n"
+                        f"Direction: {pos['direction']}\n"
+                        f"Entry: ${float(pos['entry_price']):,.2f}\n"
+                        f"Current price: Unavailable\n"
+                        f"Unrealized P&amp;L: Unavailable\n"
+                    )
+                msg += (
+                    f"Size: {float(pos['size_value']):,.2f}\n"
+                    f"SL price: ${float(pos['sl_price']):,.2f}\n"
+                    f"TP price: ${float(pos['tp_price']):,.2f}\n"
+                    f"Opened: {pos.get('opened_at', 'Unknown')}"
+                )
+            else:
+                msg += "\nNo open position"
         send_telegram(msg)
 
-    elif cmd == "/set_sl" and len(parts) > 1:
-        state["sl_pct"] = float(parts[1])
-        save_state(state)
-        send_telegram(f"Stop Loss set to {state['sl_pct']}%")
-
-    elif cmd == "/set_tp" and len(parts) > 1:
-        state["tp_pct"] = float(parts[1])
-        save_state(state)
-        send_telegram(f"Take Profit set to {state['tp_pct']}%")
-
-    elif cmd == "/set_size" and len(parts) > 1:
-        state["trade_pct"] = float(parts[1])
-        save_state(state)
-        send_telegram(f"Trade size set to {state['trade_pct']}% of capital")
-
-    elif cmd == "/capital" and len(parts) > 1:
-        state["capital"] = float(parts[1])
-        save_state(state)
-        send_telegram(f"Capital set to {state['capital']:,.0f}")
+    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/capital") and len(parts) > 1:
+        try:
+            value = float(parts[1])
+            if cmd == "/set_sl":
+                if not 0 <= value <= 100:
+                    raise ValueError("SL must be between 0 and 100")
+                state["sl_pct"] = value
+                label = f"Stop Loss set to {value}%"
+            elif cmd == "/set_tp":
+                if not 0 <= value <= 500:
+                    raise ValueError("TP must be between 0 and 500")
+                state["tp_pct"] = value
+                label = f"Take Profit set to {value}%"
+            elif cmd == "/set_size":
+                if not 0 < value <= 100:
+                    raise ValueError("Trade size must be greater than 0 and at most 100")
+                state["trade_pct"] = value
+                label = f"Trade size set to {value}% of capital"
+            else:
+                if value <= 0:
+                    raise ValueError("Capital must be greater than zero")
+                state["capital"] = value
+                label = f"Capital set to {value:,.2f}"
+            save_state()
+            send_telegram(label)
+        except ValueError as exc:
+            send_telegram(f"Invalid value: {exc}")
 
     elif cmd == "/start":
         state["enabled"] = True
-        save_state(state)
-        send_telegram("Bot enabled")
+        save_state()
+        send_telegram("Bot enabled. A new trade will be considered at the next unprocessed completed 6-hour UTC cycle.")
 
     elif cmd == "/stop":
         state["enabled"] = False
-        save_state(state)
-        send_telegram("Bot disabled (no new trades)")
+        save_state()
+        send_telegram("New trades disabled. Existing positions will still be monitored and closed by SL/TP or at the next 6-hour boundary.")
+
+    elif cmd in ("/carry_on", "/carry_off"):
+        enabled = cmd == "/carry_on"
+        with state_lock:
+            state["carry_forward_same_direction"] = enabled
+            save_state()
+        send_telegram(
+            "Carry-forward is now <b>ON</b>. Same-direction signals will keep the existing position open."
+            if enabled else
+            "Carry-forward is now <b>OFF</b>. The position will close at each 6-hour boundary and a fresh trade will be considered."
+        )
+
+    elif cmd == "/carry":
+        if len(parts) < 2 or parts[1].lower() not in ("on", "off", "status"):
+            send_telegram("Usage: /carry on, /carry off, or /carry status")
+        elif parts[1].lower() == "status":
+            enabled = bool(state.get("carry_forward_same_direction", False))
+            send_telegram(f"Carry-forward is currently <b>{'ON' if enabled else 'OFF'}</b>.")
+        else:
+            enabled = parts[1].lower() == "on"
+            with state_lock:
+                state["carry_forward_same_direction"] = enabled
+                save_state()
+            send_telegram(
+                "Carry-forward is now <b>ON</b>. Same-direction signals will keep the existing position open."
+                if enabled else
+                "Carry-forward is now <b>OFF</b>. The position will close at each 6-hour boundary and a fresh trade will be considered."
+            )
 
     elif cmd == "/reset":
+        price = get_btc_price()
+        if state.get("position") and price is not None:
+            close_trade("RESET", price)
+        elif state.get("position"):
+            send_telegram("Cannot reset while a position is open because BTC price is unavailable. Try again.")
+            return
         state["capital"] = 100000.0
         state["position"] = None
         state["equity_history"] = []
-        save_state(state)
-        send_telegram("Capital reset to 1 lakh, position closed")
+        save_state()
+        send_telegram("Capital reset to 100,000. Existing position closed if one was open.")
 
     elif cmd == "/help":
         send_telegram(
             "<b>Commands</b>\n"
-            "/status - show current state\n"
-            "/set_sl 0.2 - set stop loss %\n"
-            "/set_tp 5 - set take profit %\n"
-            "/set_size 50 - set trade size %\n"
+            "/status - current BTC price, position and unrealized P&amp;L\n"
+            "/set_sl 0.2 - set stop loss % of position\n"
+            "/set_tp 5 - set take profit % of position\n"
+            "/set_size 50 - set trade size % of capital\n"
             "/capital 200000 - set capital\n"
-            "/start - enable trading\n"
-            "/stop - disable new trades\n"
-            "/reset - reset capital & close position\n"
+            "/start - enable new trades\n"
+            "/stop - disable new trades (position monitoring continues)\n"
+            "/carry on - carry a position forward when the next signal has the same direction\n"
+            "/carry off - close at every 6-hour boundary (default)\n"
+            "/carry status - show carry-forward setting\n"
+            "/carry_on or /carry_off - quick toggle\n"
+            "/reset - reset capital and close any open position\n"
             "/help - this message"
         )
 
-# Poll Telegram updates (simple long-poll)
+
 def telegram_poller():
-    offset = 0
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Telegram is not configured; set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.")
+        return
+
+    offset = None
     while True:
         try:
-            if TELEGRAM_TOKEN.startswith("YOUR_"):
-                time.sleep(30)
-                continue
-            r = requests.get(
+            params = {"timeout": 30}
+            if offset is not None:
+                params["offset"] = offset
+            response = session.get(
                 f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
-                params={"offset": offset, "timeout": 30},
+                params=params,
                 timeout=35
             )
-            data = r.json()
-            for upd in data.get("result", []):
-                offset = upd["update_id"] + 1
-                msg = upd.get("message", {})
-                if str(msg.get("chat", {}).get("id")) == str(TELEGRAM_CHAT_ID):
-                    handle_telegram_command(msg.get("text", ""))
-        except Exception as e:
-            print("TG poll error:", e)
-        time.sleep(2)
+            response.raise_for_status()
+            data = response.json()
+            for update in data.get("result", []):
+                offset = update["update_id"] + 1
+                message = update.get("message", {})
+                if str(message.get("chat", {}).get("id")) == str(TELEGRAM_CHAT_ID):
+                    handle_telegram_command(message.get("text", ""))
+        except Exception as exc:
+            print("Telegram poll error:", exc)
+            time.sleep(5)
+
 
 # ==================== DATA ====================
-def get_latest_fg_change():
-    """Return the F&G change of the most recent completed 6h period."""
+def current_utc_bucket_start(now=None):
+    now = now or datetime.now(timezone.utc)
+    hour_bucket = (now.hour // 6) * 6
+    return now.replace(hour=hour_bucket, minute=0, second=0, microsecond=0)
+
+
+def get_latest_completed_fg_bucket():
+    """
+    Return (bucket_key, F&G change) for the latest fully completed UTC 6h bucket.
+    The currently forming bucket is never used as a signal.
+    """
     try:
-        r = requests.get(API_URL, timeout=15)
-        data = r.json()
-        if not data:
+        response = session.get(API_URL, timeout=20)
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list) or not rows:
             return None
 
         buckets = {}
-        for row in data:
-            dt = datetime.fromisoformat(row["interval_end_time"].replace("Z", "+00:00"))
-            hour_bucket = (dt.hour // 6) * 6
-            key = dt.replace(hour=hour_bucket, minute=0, second=0, microsecond=0)
-            buckets.setdefault(key, []).append(row)
+        for row in rows:
+            timestamp = row.get("interval_end_time")
+            if not timestamp:
+                continue
+            dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(timezone.utc)
+            bucket_hour = (dt.hour // 6) * 6
+            bucket_start = dt.replace(hour=bucket_hour, minute=0, second=0, microsecond=0)
+            buckets.setdefault(bucket_start, []).append(row)
 
-        if not buckets:
+        # A bucket is complete only when its start is earlier than the current
+        # UTC 6-hour bucket start.
+        current_bucket = current_utc_bucket_start()
+        completed = [key for key in buckets if key < current_bucket]
+        if not completed:
             return None
 
-        latest_key = max(buckets.keys())
-        rows = sorted(buckets[latest_key], key=lambda x: x["interval_end_time"])
-        fg_open = rows[0]["open_actual_value"]
-        fg_close = rows[-1]["close_actual_value"]
-        return fg_close - fg_open
-    except Exception as e:
-        print("FG fetch error:", e)
+        latest_key = max(completed)
+        bucket_rows = sorted(
+            buckets[latest_key],
+            key=lambda row: row["interval_end_time"]
+        )
+        fg_open = float(bucket_rows[0]["open_actual_value"])
+        fg_close = float(bucket_rows[-1]["close_actual_value"])
+        return latest_key.isoformat(), fg_close - fg_open
+
+    except Exception as exc:
+        print("F&G fetch error:", exc)
         return None
+
 
 def get_btc_price():
     try:
-        r = requests.get(PRICE_API, timeout=10)
-        return r.json()["bitcoin"]["usd"]
-    except Exception as e:
-        print("Price error:", e)
+        response = session.get(PRICE_API, timeout=10)
+        response.raise_for_status()
+        return float(response.json()["bitcoin"]["usd"])
+    except Exception as exc:
+        print("Price error:", exc)
         return None
 
+
 # ==================== TRADING LOGIC ====================
-def open_trade(direction, entry_price):
-    size_value = state["capital"] * (state["trade_pct"] / 100)
-    sl_pct = state["sl_pct"] / 100
-    tp_pct = state["tp_pct"] / 100
+def open_trade(direction, entry_price, cycle_key):
+    with state_lock:
+        size_value = state["capital"] * (state["trade_pct"] / 100.0)
+        sl_fraction = state["sl_pct"] / 100.0
+        tp_fraction = state["tp_pct"] / 100.0
 
-    if direction == "LONG":
-        sl_price = entry_price * (1 - sl_pct)
-        tp_price = entry_price * (1 + tp_pct)
-    else:  # SHORT
-        sl_price = entry_price * (1 + sl_pct)
-        tp_price = entry_price * (1 - tp_pct)
+        if direction == "LONG":
+            sl_price = entry_price * (1.0 - sl_fraction)
+            tp_price = entry_price * (1.0 + tp_fraction)
+        else:
+            sl_price = entry_price * (1.0 + sl_fraction)
+            tp_price = entry_price * (1.0 - tp_fraction)
 
-    state["position"] = {
-        "direction": direction,
-        "entry_price": entry_price,
-        "size_value": size_value,
-        "sl_price": sl_price,
-        "tp_price": tp_price,
-        "opened_at": datetime.now(timezone.utc).isoformat()
-    }
-    save_state(state)
+        state["last_processed_cycle"] = cycle_key
+        state["position"] = {
+            "direction": direction,
+            "entry_price": entry_price,
+            "size_value": size_value,
+            "sl_price": sl_price,
+            "tp_price": tp_price,
+            "opened_at": datetime.now(timezone.utc).isoformat(),
+            "cycle_key": cycle_key
+        }
+        save_state()
+
     send_telegram(
         f"<b>Opened {direction}</b>\n"
-        f"Entry: ${entry_price:,.0f}\n"
-        f"Size: {size_value:,.0f}\n"
-        f"SL: ${sl_price:,.0f} ({state['sl_pct']}%)\n"
-        f"TP: ${tp_price:,.0f} ({state['tp_pct']}%)"
+        f"Signal cycle: {cycle_key}\n"
+        f"Entry: ${entry_price:,.2f}\n"
+        f"Size: {size_value:,.2f}\n"
+        f"SL: ${sl_price:,.2f} ({state['sl_pct']}%)\n"
+        f"TP: ${tp_price:,.2f} ({state['tp_pct']}%)"
     )
 
+
 def close_trade(reason, exit_price):
-    pos = state["position"]
-    if not pos:
-        return
+    with state_lock:
+        pos = state.get("position")
+        if not pos:
+            return False
 
-    entry = pos["entry_price"]
-    direction = pos["direction"]
-    size = pos["size_value"]
+        entry = float(pos["entry_price"])
+        direction = pos["direction"]
+        size = float(pos["size_value"])
 
-    if direction == "LONG":
-        ret = (exit_price - entry) / entry
-    else:
-        ret = (entry - exit_price) / entry
+        if direction == "LONG":
+            trade_return = (exit_price - entry) / entry
+        else:
+            trade_return = (entry - exit_price) / entry
 
-    pnl = size * ret
-    state["capital"] += pnl
-    state["position"] = None
-    state["equity_history"].append({
-        "time": datetime.now(timezone.utc).isoformat(),
-        "capital": state["capital"],
-        "pnl": pnl,
-        "reason": reason
-    })
-    save_state(state)
+        pnl = size * trade_return
+        state["capital"] += pnl
+        state["position"] = None
+        state["equity_history"].append({
+            "time": datetime.now(timezone.utc).isoformat(),
+            "capital": state["capital"],
+            "pnl": pnl,
+            "reason": reason,
+            "direction": direction,
+            "entry_price": entry,
+            "exit_price": exit_price,
+            "cycle_key": pos.get("cycle_key")
+        })
+        save_state()
+        new_capital = state["capital"]
 
     send_telegram(
         f"<b>Closed {direction} ({reason})</b>\n"
-        f"Entry: ${entry:,.0f} → Exit: ${exit_price:,.0f}\n"
-        f"PnL: {pnl:+,.0f}\n"
-        f"New capital: {state['capital']:,.0f}"
+        f"Entry: ${entry:,.2f} → Exit: ${exit_price:,.2f}\n"
+        f"PnL: {pnl:+,.2f}\n"
+        f"New capital: {new_capital:,.2f}"
     )
+    return True
 
-def check_open_position():
+
+def check_open_position(price=None):
     pos = state.get("position")
     if not pos:
         return
 
-    price = get_btc_price()
+    if price is None:
+        price = get_btc_price()
     if price is None:
         return
 
     direction = pos["direction"]
-    sl = pos["sl_price"]
-    tp = pos["tp_price"]
+    sl = float(pos["sl_price"])
+    tp = float(pos["tp_price"])
 
     hit_sl = (direction == "LONG" and price <= sl) or (direction == "SHORT" and price >= sl)
     hit_tp = (direction == "LONG" and price >= tp) or (direction == "SHORT" and price <= tp)
@@ -286,64 +442,141 @@ def check_open_position():
     elif hit_tp:
         close_trade("TP", price)
 
-def trading_cycle():
-    if not state["enabled"]:
-        print("Bot disabled, skipping cycle")
+
+def process_new_completed_cycle():
+    """Process a completed UTC 6-hour bucket exactly once.
+
+    With carry-forward enabled, retain an open position only when the new
+    completed F&G signal is valid and has the same direction. The original
+    entry, size and SL/TP levels are deliberately left unchanged.
+    """
+    latest = get_latest_completed_fg_bucket()
+    if latest is None:
         return
 
-    print(f"[{datetime.now()}] Running trading cycle...")
-
-    # First check if current position hit SL/TP
-    check_open_position()
-
-    # Get latest F&G change
-    fg_chg = get_latest_fg_change()
-    if fg_chg is None:
-        send_telegram("Failed to fetch F&G data")
+    cycle_key, fg_change = latest
+    if state.get("last_processed_cycle") == cycle_key:
         return
 
-    state["last_fg_change"] = fg_chg
+    market_price = get_btc_price()
+    if market_price is None:
+        print("Cannot process cycle: BTC price unavailable; will retry.")
+        return
+
+    state["last_fg_change"] = fg_change
     state["last_check"] = datetime.now(timezone.utc).isoformat()
-    save_state(state)
 
-    # If we already have a position, skip opening a new one
+    valid_signal = abs(fg_change) >= SIGNAL_THRESHOLD
+    new_direction = ("SHORT" if fg_change < 0 else "LONG") if valid_signal else None
+    existing = state.get("position")
+    carry_enabled = bool(state.get("carry_forward_same_direction", False))
+
+    # Carry only while the bot is enabled and the new signal agrees with the
+    # existing position. SL/TP monitoring continues independently between cycles.
+    if (existing and state.get("enabled") and carry_enabled
+            and new_direction is not None
+            and new_direction == existing.get("direction")):
+        with state_lock:
+            existing["cycle_key"] = cycle_key
+            existing["last_carried_at"] = datetime.now(timezone.utc).isoformat()
+            existing["carried_cycles"] = int(existing.get("carried_cycles", 0)) + 1
+            state["last_processed_cycle"] = cycle_key
+            save_state()
+        send_telegram(
+            f"<b>Position carried forward</b>\n"
+            f"Direction: {new_direction}\n"
+            f"New signal cycle: {cycle_key}\n"
+            f"F&amp;G change: {fg_change:+.2f}\n"
+            f"Original entry: ${float(existing['entry_price']):,.2f}\n"
+            f"Original SL/TP remain unchanged."
+        )
+        return
+
+    # No carry, opposite signal, neutral signal, or bot disabled: close any
+    # existing position at this boundary before considering a new entry.
     if state.get("position"):
-        send_telegram(f"Position still open. F&G chg: {fg_chg:+.2f}")
+        close_trade("TIME", market_price)
+
+    if not state.get("enabled"):
+        with state_lock:
+            state["last_processed_cycle"] = cycle_key
+            save_state()
+        send_telegram(
+            f"Completed UTC cycle {cycle_key}. Existing position closed at TIME. "
+            f"New trade skipped because bot is disabled. F&amp;G change: {fg_change:+.2f}"
+        )
         return
 
-    # Decide direction
-    if abs(fg_chg) < 0.05:
-        send_telegram(f"F&G change too small ({fg_chg:+.2f}), skipping")
+    if not valid_signal:
+        with state_lock:
+            state["last_processed_cycle"] = cycle_key
+            save_state()
+        send_telegram(
+            f"Completed UTC cycle {cycle_key}: F&amp;G change {fg_change:+.2f} "
+            f"is below threshold {SIGNAL_THRESHOLD:.2f}; no trade opened."
+        )
         return
 
-    direction = "SHORT" if fg_chg < 0 else "LONG"
-    price = get_btc_price()
-    if price is None:
-        send_telegram("Could not get BTC price, skipping trade")
+    open_trade(new_direction, market_price, cycle_key)
+
+
+def migrate_legacy_state():
+    """
+    The previous bot did not persist a UTC cycle key. If an old state file has
+    last_check, treat the latest completed bucket as already handled on upgrade
+    so a restart does not duplicate a signal. Keep any existing position open.
+    """
+    if state.get("last_processed_cycle") or not state.get("last_check"):
         return
 
-    open_trade(direction, price)
+    latest = get_latest_completed_fg_bucket()
+    if latest is None:
+        return
 
-# ==================== MAIN ====================
+    cycle_key, _ = latest
+    state["last_processed_cycle"] = cycle_key
+    if state.get("position"):
+        state["position"].setdefault("cycle_key", cycle_key)
+    save_state()
+    print(f"Migrated legacy state; cycle {cycle_key} marked as already handled.")
+
+
 def main():
+    migrate_legacy_state()
     print("F&G Paper Trading Bot started")
-    send_telegram("F&G Paper Trading Bot started. Use /help for commands.")
+    send_telegram(
+        "F&amp;G Paper Trading Bot started. "
+        "Signals use completed UTC 6-hour cycles. Carry-forward is "
+        f"{'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}. "
+        "Use /help for commands."
+    )
 
-    # Start Telegram poller in background
-    threading.Thread(target=telegram_poller, daemon=True).start()
+    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
+        threading.Thread(target=telegram_poller, daemon=True).start()
 
-    # Run immediately once
-    trading_cycle()
-
-    # Schedule every 6 hours
-    schedule.every(6).hours.do(trading_cycle)
-
-    # Also check open position more frequently (every 15 min) for SL/TP
-    schedule.every(15).minutes.do(check_open_position)
+    last_price_check = 0.0
+    last_cycle_check = 0.0
 
     while True:
-        schedule.run_pending()
-        time.sleep(30)
+        try:
+            now_mono = time.monotonic()
+
+            # Check the F&G API once per minute, not on every short main-loop pass.
+            # A cycle is only processed if its completed UTC bucket is new.
+            if now_mono - last_cycle_check >= 60:
+                process_new_completed_cycle()
+                last_cycle_check = now_mono
+
+            # Continue monitoring an open position regardless of /start or /stop.
+            if state.get("position") and now_mono - last_price_check >= PRICE_CHECK_SECONDS:
+                check_open_position()
+                last_price_check = now_mono
+
+        except Exception as exc:
+            print("Main loop error:", exc)
+
+        time.sleep(MAIN_LOOP_SECONDS)
+
 
 if __name__ == "__main__":
     main()
