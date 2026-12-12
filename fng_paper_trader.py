@@ -18,6 +18,24 @@ import requests
 import threading
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# ==================== TIMEZONE ====================
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def format_ist(value):
+    """Format an ISO timestamp as Indian Standard Time for Telegram display."""
+    if not value:
+        return "N/A"
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).strftime("%d-%m-%Y %I:%M:%S %p IST")
+    except (TypeError, ValueError):
+        return str(value)
+
 
 # ==================== CONFIG ====================
 BASE_DIR = Path(__file__).resolve().parent
@@ -127,7 +145,7 @@ def handle_telegram_command(text):
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
                 f"Last F&amp;G change: {state.get('last_fg_change')}\n"
-                f"Last processed UTC cycle: {state.get('last_processed_cycle') or 'Not yet'}\n"
+                f"Last processed cycle: {format_ist(state.get('last_processed_cycle')) if state.get('last_processed_cycle') else 'Not yet'}\n"
                 f"Current BTC price: {'$' + format(price, ',.2f') if price is not None else 'Unavailable'}\n"
             )
             if pos:
@@ -152,7 +170,7 @@ def handle_telegram_command(text):
                     f"Size: {float(pos['size_value']):,.2f}\n"
                     f"SL price: ${float(pos['sl_price']):,.2f}\n"
                     f"TP price: ${float(pos['tp_price']):,.2f}\n"
-                    f"Opened: {pos.get('opened_at', 'Unknown')}"
+                    f"Opened: {format_ist(pos.get('opened_at'))}"
                 )
             else:
                 msg += "\nNo open position"
@@ -372,7 +390,7 @@ def open_trade(direction, entry_price, cycle_key):
 
     send_telegram(
         f"<b>Opened {direction}</b>\n"
-        f"Signal cycle: {cycle_key}\n"
+        f"Signal cycle: {format_ist(cycle_key)}\n"
         f"Entry: ${entry_price:,.2f}\n"
         f"Size: {size_value:,.2f}\n"
         f"SL: ${sl_price:,.2f} ({state['sl_pct']}%)\n"
@@ -415,7 +433,8 @@ def close_trade(reason, exit_price):
         f"<b>Closed {direction} ({reason})</b>\n"
         f"Entry: ${entry:,.2f} → Exit: ${exit_price:,.2f}\n"
         f"PnL: {pnl:+,.2f}\n"
-        f"New capital: {new_capital:,.2f}"
+        f"New capital: {new_capital:,.2f}\n"
+        f"Closed: {datetime.now(IST).strftime('%d-%m-%Y %I:%M:%S %p IST')}"
     )
     return True
 
@@ -485,7 +504,7 @@ def process_new_completed_cycle():
         send_telegram(
             f"<b>Position carried forward</b>\n"
             f"Direction: {new_direction}\n"
-            f"New signal cycle: {cycle_key}\n"
+            f"New signal cycle: {format_ist(cycle_key)}\n"
             f"F&amp;G change: {fg_change:+.2f}\n"
             f"Original entry: ${float(existing['entry_price']):,.2f}\n"
             f"Original SL/TP remain unchanged."
@@ -502,7 +521,7 @@ def process_new_completed_cycle():
             state["last_processed_cycle"] = cycle_key
             save_state()
         send_telegram(
-            f"Completed UTC cycle {cycle_key}. Existing position closed at TIME. "
+            f"Completed cycle {format_ist(cycle_key)}. Existing position closed at TIME. "
             f"New trade skipped because bot is disabled. F&amp;G change: {fg_change:+.2f}"
         )
         return
@@ -512,7 +531,7 @@ def process_new_completed_cycle():
             state["last_processed_cycle"] = cycle_key
             save_state()
         send_telegram(
-            f"Completed UTC cycle {cycle_key}: F&amp;G change {fg_change:+.2f} "
+            f"Completed cycle {format_ist(cycle_key)}: F&amp;G change {fg_change:+.2f} "
             f"is below threshold {SIGNAL_THRESHOLD:.2f}; no trade opened."
         )
         return
