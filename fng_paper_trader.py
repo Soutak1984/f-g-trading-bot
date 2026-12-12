@@ -127,13 +127,98 @@ def get_unrealized_pnl(position, market_price):
     return size * ret
 
 
+def send_telegram_long_message(message, max_length=3500):
+    """Send long reports in safe Telegram-sized chunks."""
+    if len(message) <= max_length:
+        send_telegram(message)
+        return
+    chunks = []
+    current = ""
+    for line in message.splitlines():
+        candidate = (current + "\n" + line) if current else line
+        if len(candidate) > max_length and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    total = len(chunks)
+    for index, chunk in enumerate(chunks, 1):
+        send_telegram(f"<b>Trade summary ({index}/{total})</b>\n{chunk}")
+
+
+def send_trade_summary():
+    """Report aggregate results and every closed trade recorded in equity_history."""
+    with state_lock:
+        history = list(state.get("equity_history", []))
+        capital = float(state.get("capital", 0.0))
+        initial_capital = float(DEFAULTS["capital"])
+
+    total = len(history)
+    wins = sum(1 for trade in history if float(trade.get("pnl", 0.0)) > 0)
+    losses = sum(1 for trade in history if float(trade.get("pnl", 0.0)) < 0)
+    breakeven = total - wins - losses
+    total_pnl = sum(float(trade.get("pnl", 0.0)) for trade in history)
+    win_rate = (wins / total * 100.0) if total else 0.0
+    sl_count = sum(1 for trade in history if trade.get("reason") == "SL")
+    tp_count = sum(1 for trade in history if trade.get("reason") == "TP")
+    time_count = sum(1 for trade in history if trade.get("reason") == "TIME")
+    manual_count = sum(1 for trade in history if trade.get("reason") == "MANUAL")
+
+    lines = [
+        "<b>F&amp;G Bot — Complete Trade Summary</b>",
+        f"Closed trades: {total}",
+        f"Wins: {wins} | Losses: {losses} | Breakeven: {breakeven}",
+        f"Win rate: {win_rate:.2f}%",
+        f"Total realized P&amp;L: {total_pnl:+,.2f}",
+        f"Current capital: {capital:,.2f}",
+        f"Change from default capital ({initial_capital:,.2f}): {capital - initial_capital:+,.2f}",
+        f"Exit reasons — SL: {sl_count} | TP: {tp_count} | TIME: {time_count} | MANUAL: {manual_count}",
+    ]
+    if not history:
+        lines.append("\nNo closed trades recorded yet.")
+    else:
+        lines.append("\n<b>Trade history (oldest first)</b>")
+        for index, trade in enumerate(history, 1):
+            direction = trade.get("direction", "UNKNOWN")
+            reason = trade.get("reason", "UNKNOWN")
+            pnl = float(trade.get("pnl", 0.0))
+            closed_at = format_ist(trade.get("time"))
+            entry = float(trade.get("entry_price", 0.0))
+            exit_price = float(trade.get("exit_price", 0.0))
+            lines.append(
+                f"{index}. {direction} | {reason} | P&amp;L: {pnl:+,.2f}\n"
+                f"   Entry: ${entry:,.2f} → Exit: ${exit_price:,.2f}\n"
+                f"   Closed: {closed_at}"
+            )
+    send_telegram_long_message("\n".join(lines))
+
 def handle_telegram_command(text):
     parts = text.strip().split()
     if not parts:
         return
     cmd = parts[0].lower()
 
-    if cmd == "/status":
+    if cmd == "/exit":
+        with state_lock:
+            has_position = state.get("position") is not None
+        if not has_position:
+            send_telegram("There is no open position to close.")
+            return
+        price = get_btc_price()
+        if price is None:
+            send_telegram("Cannot close the position: BTC market price is unavailable. Please try again.")
+            return
+        if close_trade("MANUAL", price):
+            send_telegram("Manual exit completed successfully.")
+        else:
+            send_telegram("The position was already closed; no manual exit was performed.")
+
+    elif cmd == "/summary":
+        send_trade_summary()
+
+    elif cmd == "/status":
         price = get_btc_price()
         with state_lock:
             pos = state.get("position")
@@ -258,7 +343,8 @@ def handle_telegram_command(text):
     elif cmd == "/help":
         send_telegram(
             "<b>Commands</b>\n"
-            "/status - current BTC price, position and unrealized P&amp;L\n"
+            "/status - current BTC price, position and unrealized P&amp;L\n"            "/exit - manually close the current open position at market price\n"
+            "/summary - complete closed-trade statistics and trade history\n"
             "/set_sl 0.2 - set stop loss % of position\n"
             "/set_tp 5 - set take profit % of position\n"
             "/set_size 50 - set trade size % of capital\n"
