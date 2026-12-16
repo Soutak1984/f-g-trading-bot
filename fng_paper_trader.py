@@ -90,6 +90,11 @@ def load_state():
             merged.update(loaded if isinstance(loaded, dict) else {})
             if not isinstance(merged.get("equity_history"), list):
                 merged["equity_history"] = []
+            # Enforce the one-hour minimum when upgrading older saved settings.
+            try:
+                merged["trend_check_minutes"] = max(60, int(merged.get("trend_check_minutes", 60)))
+            except (TypeError, ValueError):
+                merged["trend_check_minutes"] = 60
             return merged
         except Exception as exc:
             print("State load error:", exc)
@@ -647,7 +652,7 @@ def process_intracycle_reversal():
     pos = state.get("position")
     if not pos:
         return
-    interval = int(state.get("trend_check_minutes", 30))
+    interval = int(state.get("trend_check_minutes", 60))
     latest = get_latest_completed_fg_bucket(interval)
     if latest is None:
         return
@@ -806,7 +811,7 @@ def main():
                 last_cycle_check = now_mono
 
             # Recheck F&G direction during the trade; never use a forming bucket.
-            trend_interval = max(60, int(state.get("trend_check_minutes", 30)) * 60)
+            trend_interval = max(60, int(state.get("trend_check_minutes", 60)) * 60)
             if state.get("position") and now_mono - last_trend_check >= trend_interval:
                 process_intracycle_reversal()
                 last_trend_check = now_mono
