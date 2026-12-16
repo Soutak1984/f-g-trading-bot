@@ -8,11 +8,11 @@ Signal behaviour:
 - New entries continue to use the original completed UTC 6-hour Fear & Greed
   open-to-close change and the original SIGNAL_THRESHOLD.
 - While a position is open, the bot rechecks the same Fear & Greed prediction
-  using completed 30-minute buckets by default.
+  using completed 60-minute (1-hour) buckets by default.
 - A valid opposite F&G prediction closes the open position with reason REVERSAL.
 - Neutral 30-minute changes do not close a position.
 - No technical indicators are used for trend prediction.
-- A forming 30-minute bucket is never used. A bucket ending before the trade
+- A forming 1-hour (or configured longer) bucket is never used. A bucket ending before the trade
   opened is ignored.
 
 Trailing stop:
@@ -34,7 +34,7 @@ Brokerage:
 
 Telegram commands:
 /status
-/set_trend_interval 30
+/set_trend_interval 60
 /set_trail_activation 0.5
 /set_trail_distance 0.3
 /trailing_on
@@ -56,8 +56,8 @@ Telegram commands:
 /help
 
 Trend interval:
-- Must be between 5 and 360 minutes, in multiples of 5.
-- Default is 30 minutes.
+- Must be between 60 and 360 minutes, in multiples of 5.
+- Default is 60 minutes (1 hour).
 
 Trailing defaults:
 - Activation: 0.5% ROI.
