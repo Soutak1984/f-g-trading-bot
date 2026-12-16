@@ -788,7 +788,7 @@ def main():
     send_telegram(
         "F&amp;G Paper Trading Bot started. "
         "Entries use completed 6-hour F&G cycles; open positions are rechecked "
-        f"every {state.get('trend_check_minutes', 30)} minutes using completed F&G buckets. Carry-forward is "
+        f"every {state.get('trend_check_minutes', 60)} minutes using completed F&G buckets. Carry-forward is "
         f"{'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}. "
         "Use /help for commands."
     )
