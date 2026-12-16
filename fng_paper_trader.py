@@ -62,7 +62,7 @@ DEFAULTS = {
     "tp_pct": 4.0,
     "enabled": True,
     "carry_forward_same_direction": False,
-    "trend_check_minutes": 30,
+    "trend_check_minutes": 60,
     "last_processed_trend_cycle": None,
     "trailing_enabled": True,
     "trailing_activation_pct": 0.5,
@@ -246,7 +246,7 @@ def handle_telegram_command(text):
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
-                f"F&G recheck: every {state.get('trend_check_minutes', 30)} minutes\n"
+                f"F&G recheck: every {state.get('trend_check_minutes', 60)} minutes\n"
                 f"Trailing: {'ON' if state.get('trailing_enabled', True) else 'OFF'} | Activation: {state.get('trailing_activation_pct', 0.5)}% ROI | Distance: {state.get('trailing_distance_pct', 0.3)}% ROI\n"
                 f"Brokerage: {state.get('brokerage_pct', 0.05)}% per side\n"
                 f"Last F&amp;G change: {state.get('last_fg_change')}\n"
@@ -318,8 +318,8 @@ def handle_telegram_command(text):
                 state["brokerage_pct"] = value
                 label = f"Brokerage set to {value}% per side (new trades)"
             elif cmd == "/set_trend_interval":
-                if not 5 <= value <= 360 or value % 5 != 0:
-                    raise ValueError("Trend interval must be 5–360 minutes in multiples of 5")
+                if not 60 <= value <= 360 or value % 5 != 0:
+                    raise ValueError("Trend interval must be at least 60 minutes and at most 360, in multiples of 5")
                 state["trend_check_minutes"] = int(value)
                 label = f"F&G recheck interval set to {int(value)} minutes"
             elif cmd == "/set_leverage":
@@ -403,7 +403,7 @@ def handle_telegram_command(text):
             "/set_tp 5 - set take profit % of position\n"
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
-            "/set_trend_interval 30 - F&G recheck interval in minutes\n"
+            "/set_trend_interval 60 - F&G recheck interval (minimum 60 minutes)\n"
             "/set_trail_activation 0.5 - trailing activation threshold (% ROI)\n"
             "/set_trail_distance 0.3 - trailing stop distance (% ROI)\n"
             "/trailing_on or /trailing_off - enable/disable trailing stop\n"
@@ -643,7 +643,7 @@ def check_open_position(price=None):
 
 
 def process_intracycle_reversal():
-    """Use the existing F&G delta prediction on each completed 30-minute bucket."""
+    """Use the existing F&G delta prediction on each completed hourly-or-longer bucket."""
     pos = state.get("position")
     if not pos:
         return
@@ -669,7 +669,7 @@ def process_intracycle_reversal():
             send_telegram(
                 f"<b>F&amp;G REVERSAL DETECTED</b>\n"
                 f"Current: {pos['direction']} | New prediction: {predicted}\n"
-                f"30-minute F&amp;G change: {fg_change:+.2f}\nClosing position."
+                f"{interval}-minute F&amp;G change: {fg_change:+.2f}\nClosing position."
             )
             close_trade("REVERSAL", price)
 
