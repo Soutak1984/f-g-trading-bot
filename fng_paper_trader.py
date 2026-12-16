@@ -62,8 +62,6 @@ DEFAULTS = {
     "tp_pct": 4.0,
     "enabled": True,
     "carry_forward_same_direction": False,
-    "trend_check_minutes": 60,
-    "last_processed_trend_cycle": None,
     "trailing_enabled": True,
     "trailing_activation_pct": 0.5,
     "trailing_distance_pct": 0.3,
@@ -90,11 +88,6 @@ def load_state():
             merged.update(loaded if isinstance(loaded, dict) else {})
             if not isinstance(merged.get("equity_history"), list):
                 merged["equity_history"] = []
-            # Enforce the one-hour minimum when upgrading older saved settings.
-            try:
-                merged["trend_check_minutes"] = max(60, int(merged.get("trend_check_minutes", 60)))
-            except (TypeError, ValueError):
-                merged["trend_check_minutes"] = 60
             return merged
         except Exception as exc:
             print("State load error:", exc)
@@ -251,7 +244,6 @@ def handle_telegram_command(text):
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
-                f"F&G recheck: every {state.get('trend_check_minutes', 60)} minutes\n"
                 f"Trailing: {'ON' if state.get('trailing_enabled', True) else 'OFF'} | Activation: {state.get('trailing_activation_pct', 0.5)}% ROI | Distance: {state.get('trailing_distance_pct', 0.3)}% ROI\n"
                 f"Brokerage: {state.get('brokerage_pct', 0.05)}% per side\n"
                 f"Last F&amp;G change: {state.get('last_fg_change')}\n"
@@ -288,8 +280,7 @@ def handle_telegram_command(text):
         send_telegram(msg)
 
     elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital",
-                 "/set_trail_activation", "/set_trail_distance", "/set_brokerage",
-                 "/set_trend_interval") and len(parts) > 1:
+                 "/set_trail_activation", "/set_trail_distance", "/set_brokerage") and len(parts) > 1:
         try:
             value = float(parts[1])
             if cmd == "/set_sl":
@@ -322,11 +313,6 @@ def handle_telegram_command(text):
                     raise ValueError("Brokerage must be between 0 and 5% per side")
                 state["brokerage_pct"] = value
                 label = f"Brokerage set to {value}% per side (new trades)"
-            elif cmd == "/set_trend_interval":
-                if not 60 <= value <= 360 or value % 5 != 0:
-                    raise ValueError("Trend interval must be at least 60 minutes and at most 360, in multiples of 5")
-                state["trend_check_minutes"] = int(value)
-                label = f"F&G recheck interval set to {int(value)} minutes"
             elif cmd == "/set_leverage":
                 if not 1 <= value <= 125:
                     raise ValueError("Leverage must be between 1x and 125x")
@@ -408,7 +394,7 @@ def handle_telegram_command(text):
             "/set_tp 5 - set take profit % of position\n"
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
-            "/set_trend_interval 60 - F&G recheck interval (minimum 60 minutes)\n"
+
             "/set_trail_activation 0.5 - trailing activation threshold (% ROI)\n"
             "/set_trail_distance 0.3 - trailing stop distance (% ROI)\n"
             "/trailing_on or /trailing_off - enable/disable trailing stop\n"
@@ -460,8 +446,11 @@ def current_utc_bucket_start(now=None):
     return now.replace(hour=hour_bucket, minute=0, second=0, microsecond=0)
 
 
-def get_latest_completed_fg_bucket(interval_minutes=360):
-    """Return the same F&G open-to-close signal for a completed UTC bucket."""
+def get_latest_completed_fg_bucket():
+    """
+    Return (bucket_key, F&G change) for the latest fully completed UTC 6h bucket.
+    The currently forming bucket is never used as a signal.
+    """
     try:
         response = session.get(API_URL, timeout=20)
         response.raise_for_status()
@@ -475,13 +464,14 @@ def get_latest_completed_fg_bucket(interval_minutes=360):
             if not timestamp:
                 continue
             dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(timezone.utc)
-            seconds = int(interval_minutes) * 60
-            bucket_epoch = (int(dt.timestamp()) // seconds) * seconds
-            bucket_start = datetime.fromtimestamp(bucket_epoch, tz=timezone.utc)
+            bucket_hour = (dt.hour // 6) * 6
+            bucket_start = dt.replace(hour=bucket_hour, minute=0, second=0, microsecond=0)
             buckets.setdefault(bucket_start, []).append(row)
 
-        now_utc = datetime.now(timezone.utc)
-        completed = [key for key in buckets if key + timedelta(minutes=interval_minutes) <= now_utc]
+        # A bucket is complete only when its start is earlier than the current
+        # UTC 6-hour bucket start.
+        current_bucket = current_utc_bucket_start()
+        completed = [key for key in buckets if key < current_bucket]
         if not completed:
             return None
 
@@ -497,7 +487,6 @@ def get_latest_completed_fg_bucket(interval_minutes=360):
     except Exception as exc:
         print("F&G fetch error:", exc)
         return None
-
 
 def get_btc_price():
     try:
@@ -647,42 +636,6 @@ def check_open_position(price=None):
         close_trade("TP", price)
 
 
-def process_intracycle_reversal():
-    """Use the existing F&G delta prediction on each completed hourly-or-longer bucket."""
-    pos = state.get("position")
-    if not pos:
-        return
-    interval = int(state.get("trend_check_minutes", 60))
-    latest = get_latest_completed_fg_bucket(interval)
-    if latest is None:
-        return
-    bucket_key, fg_change = latest
-    if state.get("last_processed_trend_cycle") == bucket_key:
-        return
-    opened_at = datetime.fromisoformat(pos["opened_at"].replace("Z", "+00:00"))
-    bucket_end = bucket_key + timedelta(minutes=interval)
-    if bucket_end <= opened_at:
-        state["last_processed_trend_cycle"] = bucket_key
-        save_state()
-        return
-    if abs(fg_change) >= SIGNAL_THRESHOLD:
-        predicted = "SHORT" if fg_change < 0 else "LONG"
-        if predicted != pos.get("direction"):
-            price = get_btc_price()
-            if price is None:
-                return
-            send_telegram(
-                f"<b>F&amp;G REVERSAL DETECTED</b>\n"
-                f"Current: {pos['direction']} | New prediction: {predicted}\n"
-                f"{interval}-minute F&amp;G change: {fg_change:+.2f}\nClosing position."
-            )
-            close_trade("REVERSAL", price)
-
-    state["last_processed_trend_cycle"] = bucket_key
-    state["last_intracycle_fg_change"] = fg_change
-    state["last_intracycle_check"] = datetime.now(timezone.utc).isoformat()
-    save_state()
-
 
 def process_new_completed_cycle():
     """Process a completed UTC 6-hour bucket exactly once.
@@ -787,8 +740,7 @@ def main():
     print("F&G Paper Trading Bot started")
     send_telegram(
         "F&amp;G Paper Trading Bot started. "
-        "Entries use completed 6-hour F&G cycles; open positions are rechecked "
-        f"every {state.get('trend_check_minutes', 60)} minutes using completed F&G buckets. Carry-forward is "
+        "Entries and direction changes use the original completed UTC 6-hour F&G calculation. Carry-forward is "
         f"{'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}. "
         "Use /help for commands."
     )
@@ -798,7 +750,6 @@ def main():
 
     last_price_check = 0.0
     last_cycle_check = 0.0
-    last_trend_check = 0.0
 
     while True:
         try:
@@ -809,12 +760,6 @@ def main():
             if now_mono - last_cycle_check >= 60:
                 process_new_completed_cycle()
                 last_cycle_check = now_mono
-
-            # Recheck F&G direction during the trade; never use a forming bucket.
-            trend_interval = max(60, int(state.get("trend_check_minutes", 60)) * 60)
-            if state.get("position") and now_mono - last_trend_check >= trend_interval:
-                process_intracycle_reversal()
-                last_trend_check = now_mono
 
             # Monitor SL/TP/trailing independently of new-entry enablement.
             if state.get("position") and now_mono - last_price_check >= PRICE_CHECK_SECONDS:
