@@ -50,8 +50,8 @@ PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_curren
 
 # REST polling interval. An SL/TP exit can be detected up to this many seconds
 # after the market crosses the level. This is not tick-by-tick execution.
-PRICE_CHECK_SECONDS = 60
-MAIN_LOOP_SECONDS = 10
+PRICE_CHECK_SECONDS = 10
+MAIN_LOOP_SECONDS = 5
 SIGNAL_THRESHOLD = 0.05
 
 DEFAULTS = {
@@ -62,6 +62,12 @@ DEFAULTS = {
     "tp_pct": 4.0,
     "enabled": True,
     "carry_forward_same_direction": False,
+    "trend_check_minutes": 30,
+    "last_processed_trend_cycle": None,
+    "trailing_enabled": True,
+    "trailing_activation_pct": 0.5,
+    "trailing_distance_pct": 0.3,
+    "brokerage_pct": 0.05,
     "last_fg_change": None,
     "last_check": None,
     "last_processed_cycle": None,
@@ -405,11 +411,8 @@ def current_utc_bucket_start(now=None):
     return now.replace(hour=hour_bucket, minute=0, second=0, microsecond=0)
 
 
-def get_latest_completed_fg_bucket():
-    """
-    Return (bucket_key, F&G change) for the latest fully completed UTC 6h bucket.
-    The currently forming bucket is never used as a signal.
-    """
+def get_latest_completed_fg_bucket(interval_minutes=360):
+    """Return the same F&G open-to-close signal for a completed UTC bucket."""
     try:
         response = session.get(API_URL, timeout=20)
         response.raise_for_status()
@@ -423,14 +426,13 @@ def get_latest_completed_fg_bucket():
             if not timestamp:
                 continue
             dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(timezone.utc)
-            bucket_hour = (dt.hour // 6) * 6
-            bucket_start = dt.replace(hour=bucket_hour, minute=0, second=0, microsecond=0)
+            seconds = int(interval_minutes) * 60
+            bucket_epoch = (int(dt.timestamp()) // seconds) * seconds
+            bucket_start = datetime.fromtimestamp(bucket_epoch, tz=timezone.utc)
             buckets.setdefault(bucket_start, []).append(row)
 
-        # A bucket is complete only when its start is earlier than the current
-        # UTC 6-hour bucket start.
-        current_bucket = current_utc_bucket_start()
-        completed = [key for key in buckets if key < current_bucket]
+        now_utc = datetime.now(timezone.utc)
+        completed = [key for key in buckets if key + timedelta(minutes=interval_minutes) <= now_utc]
         if not completed:
             return None
 
@@ -476,6 +478,7 @@ def open_trade(direction, entry_price, cycle_key):
             tp_price = entry_price * (1.0 - tp_fraction)
 
         state["last_processed_cycle"] = cycle_key
+        state["capital"] -= notional_value * (float(state.get("brokerage_pct", 0.05)) / 100.0)
         state["position"] = {
             "direction": direction,
             "entry_price": entry_price,
@@ -484,6 +487,10 @@ def open_trade(direction, entry_price, cycle_key):
             "notional_value": notional_value,
             "sl_price": sl_price,
             "tp_price": tp_price,
+            "peak_price": entry_price,
+            "trough_price": entry_price,
+            "trailing_active": False,
+            "entry_fee": notional_value * (float(state.get("brokerage_pct", 0.05)) / 100.0),
             "opened_at": datetime.now(timezone.utc).isoformat(),
             "cycle_key": cycle_key
         }
@@ -516,13 +523,22 @@ def close_trade(reason, exit_price):
         else:
             trade_return = (entry - exit_price) / entry
 
-        pnl = size * leverage * trade_return
-        state["capital"] += pnl
+        gross_pnl = size * leverage * trade_return
+        notional = float(pos.get("notional_value", size * leverage))
+        exit_fee = notional * (float(state.get("brokerage_pct", 0.05)) / 100.0)
+        entry_fee = float(pos.get("entry_fee", 0.0))
+        pnl = gross_pnl - entry_fee - exit_fee
+        # Entry fee was deducted at entry; deduct the exit fee now.
+        state["capital"] += gross_pnl - exit_fee
         state["position"] = None
         state["equity_history"].append({
             "time": datetime.now(timezone.utc).isoformat(),
             "capital": state["capital"],
             "pnl": pnl,
+            "gross_pnl": gross_pnl,
+            "entry_fee": entry_fee,
+            "exit_fee": exit_fee,
+            "total_fees": entry_fee + exit_fee,
             "reason": reason,
             "direction": direction,
             "entry_price": entry,
@@ -535,7 +551,9 @@ def close_trade(reason, exit_price):
     send_telegram(
         f"<b>Closed {direction} ({reason})</b>\n"
         f"Entry: ${entry:,.2f} → Exit: ${exit_price:,.2f}\n"
-        f"PnL: {pnl:+,.2f}\n"
+        f"Gross PnL: {gross_pnl:+,.2f}\n"
+        f"Brokerage: {entry_fee + exit_fee:,.2f}\n"
+        f"Net PnL: {pnl:+,.2f}\n"
         f"New capital: {new_capital:,.2f}\n"
         f"Closed: {datetime.now(IST).strftime('%d-%m-%Y %I:%M:%S %p IST')}"
     )
@@ -546,23 +564,66 @@ def check_open_position(price=None):
     pos = state.get("position")
     if not pos:
         return
-
     if price is None:
         price = get_btc_price()
     if price is None:
         return
-
     direction = pos["direction"]
+    leverage = float(pos.get("leverage", 1.0))
+    entry = float(pos["entry_price"])
+    if state.get("trailing_enabled", True):
+        activation = float(state.get("trailing_activation_pct", 0.5)) / 100.0
+        distance = float(state.get("trailing_distance_pct", 0.3)) / 100.0
+        if direction == "LONG":
+            pos["peak_price"] = max(float(pos.get("peak_price", entry)), price)
+            roi = ((price - entry) / entry) * leverage
+            if roi >= activation:
+                pos["trailing_active"] = True
+                pos["sl_price"] = max(float(pos["sl_price"]), float(pos["peak_price"]) * (1 - distance / leverage))
+        else:
+            pos["trough_price"] = min(float(pos.get("trough_price", entry)), price)
+            roi = ((entry - price) / entry) * leverage
+            if roi >= activation:
+                pos["trailing_active"] = True
+                pos["sl_price"] = min(float(pos["sl_price"]), float(pos["trough_price"]) * (1 + distance / leverage))
+        save_state()
     sl = float(pos["sl_price"])
     tp = float(pos["tp_price"])
-
     hit_sl = (direction == "LONG" and price <= sl) or (direction == "SHORT" and price >= sl)
     hit_tp = (direction == "LONG" and price >= tp) or (direction == "SHORT" and price <= tp)
-
     if hit_sl:
-        close_trade("SL", price)
+        close_trade("TRAIL" if pos.get("trailing_active") else "SL", price)
     elif hit_tp:
         close_trade("TP", price)
+
+
+def process_intracycle_reversal():
+    """Use the existing F&G delta prediction on each completed 30-minute bucket."""
+    pos = state.get("position")
+    if not pos:
+        return
+    interval = int(state.get("trend_check_minutes", 30))
+    latest = get_latest_completed_fg_bucket(interval)
+    if latest is None:
+        return
+    bucket_key, fg_change = latest
+    if state.get("last_processed_trend_cycle") == bucket_key:
+        return
+    state["last_processed_trend_cycle"] = bucket_key
+    state["last_intracycle_fg_change"] = fg_change
+    save_state()
+    if abs(fg_change) < SIGNAL_THRESHOLD:
+        return
+    predicted = "SHORT" if fg_change < 0 else "LONG"
+    if predicted != pos.get("direction"):
+        price = get_btc_price()
+        if price is not None:
+            send_telegram(
+                f"<b>F&amp;G REVERSAL DETECTED</b>\\n"
+                f"Current: {pos['direction']} | New prediction: {predicted}\\n"
+                f"30-minute F&amp;G change: {fg_change:+.2f}\\nClosing position."
+            )
+            close_trade("REVERSAL", price)
 
 
 def process_new_completed_cycle():
@@ -678,6 +739,7 @@ def main():
 
     last_price_check = 0.0
     last_cycle_check = 0.0
+    last_trend_check = 0.0
 
     while True:
         try:
@@ -689,7 +751,13 @@ def main():
                 process_new_completed_cycle()
                 last_cycle_check = now_mono
 
-            # Continue monitoring an open position regardless of /start or /stop.
+            # Recheck F&G direction during the trade; never use a forming bucket.
+            trend_interval = max(60, int(state.get("trend_check_minutes", 30)) * 60)
+            if state.get("position") and now_mono - last_trend_check >= trend_interval:
+                process_intracycle_reversal()
+                last_trend_check = now_mono
+
+            # Monitor SL/TP/trailing independently of new-entry enablement.
             if state.get("position") and now_mono - last_price_check >= PRICE_CHECK_SECONDS:
                 check_open_position()
                 last_price_check = now_mono
