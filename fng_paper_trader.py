@@ -329,9 +329,10 @@ def handle_telegram_command(text):
             send_telegram(f"Invalid value: {exc}")
 
     elif cmd == "/start":
-        state["enabled"] = True
-        save_state()
-        send_telegram("Bot enabled. A new trade will be considered at the next unprocessed completed 6-hour UTC cycle.")
+        with state_lock:
+            state["enabled"] = True
+            save_state()
+        process_immediate_start_trade()
 
     elif cmd == "/stop":
         state["enabled"] = False
@@ -400,7 +401,7 @@ def handle_telegram_command(text):
             "/trailing_on or /trailing_off - enable/disable trailing stop\n"
             "/set_brokerage 0.05 - brokerage percentage per side\n"
             "/capital 200000 - set capital\n"
-            "/start - enable new trades\n"
+            "/start - enable trading and immediately evaluate the current 6-hour F&G bucket\n"
             "/stop - disable new trades (position monitoring continues)\n"
             "/carry on - carry a position forward when the next signal has the same direction\n"
             "/carry off - close at every 6-hour boundary (default)\n"
@@ -487,6 +488,86 @@ def get_latest_completed_fg_bucket():
     except Exception as exc:
         print("F&G fetch error:", exc)
         return None
+
+
+def get_current_6h_fg_signal():
+    """
+    Return the current forming UTC 6-hour bucket's open-to-latest-close F&G
+    change. Used only for an explicit /start request; scheduled entries still
+    use completed 6-hour buckets.
+    """
+    try:
+        response = session.get(API_URL, timeout=20)
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        now_utc = datetime.now(timezone.utc)
+        current_bucket = current_utc_bucket_start(now_utc)
+        bucket_rows = []
+        for row in rows:
+            timestamp = row.get("interval_end_time")
+            if not timestamp:
+                continue
+            dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(timezone.utc)
+            row_bucket_hour = (dt.hour // 6) * 6
+            row_bucket = dt.replace(hour=row_bucket_hour, minute=0, second=0, microsecond=0)
+            if row_bucket == current_bucket and dt <= now_utc:
+                bucket_rows.append(row)
+
+        if not bucket_rows:
+            return None
+
+        bucket_rows.sort(key=lambda row: row["interval_end_time"])
+        fg_open = float(bucket_rows[0]["open_actual_value"])
+        fg_latest = float(bucket_rows[-1]["close_actual_value"])
+        return current_bucket.isoformat(), fg_latest - fg_open
+
+    except Exception as exc:
+        print("Immediate F&G fetch error:", exc)
+        return None
+
+
+def process_immediate_start_trade():
+    """Open immediately from the current forming 6-hour F&G bucket on /start."""
+    with state_lock:
+        if state.get("position") is not None:
+            send_telegram("Bot enabled. An existing position is already open; no additional trade was opened.")
+            return
+
+    latest = get_current_6h_fg_signal()
+    if latest is None:
+        send_telegram(
+            "Bot enabled, but no current 6-hour F&G data is available yet. "
+            "No trade was opened; the bot will continue checking completed 6-hour cycles."
+        )
+        return
+
+    cycle_key, fg_change = latest
+    state["last_fg_change"] = fg_change
+    state["last_check"] = datetime.now(timezone.utc).isoformat()
+
+    if abs(fg_change) < SIGNAL_THRESHOLD:
+        save_state()
+        send_telegram(
+            f"Bot enabled. Current 6-hour F&G change is {fg_change:+.2f}, "
+            f"below the {SIGNAL_THRESHOLD:.2f} threshold. No immediate trade opened; "
+            "the bot will keep monitoring."
+        )
+        return
+
+    price = get_btc_price()
+    if price is None:
+        send_telegram("Bot enabled, but BTC price is unavailable. Immediate entry was not placed; the bot will keep monitoring.")
+        return
+
+    direction = "SHORT" if fg_change < 0 else "LONG"
+    open_trade(direction, price, cycle_key)
+    send_telegram(
+        f"Immediate /start entry used the current, still-forming 6-hour F&G bucket. "
+        f"F&G change: {fg_change:+.2f}. This signal is provisional until the 6-hour bucket closes."
+    )
 
 def get_btc_price():
     try:
@@ -649,7 +730,8 @@ def process_new_completed_cycle():
         return
 
     cycle_key, fg_change = latest
-    if state.get("last_processed_cycle") == cycle_key:
+    last_processed = state.get("last_processed_cycle")
+    if last_processed and cycle_key <= last_processed:
         return
 
     market_price = get_btc_price()
