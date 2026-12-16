@@ -5,8 +5,16 @@ Files:
 - requirements.txt
 
 Signal behaviour:
-- New entries continue to use the original completed UTC 6-hour Fear & Greed
+- Scheduled entries continue to use the original completed UTC 6-hour Fear & Greed
   open-to-close change and the original SIGNAL_THRESHOLD.
+- Telegram /start enables the bot and immediately evaluates the current, still-forming
+  UTC 6-hour bucket using its first open_actual_value and latest close_actual_value.
+  If the absolute change meets SIGNAL_THRESHOLD, it opens a trade immediately at
+  the current BTC market price. This immediate signal is provisional and can differ
+  from the final completed 6-hour signal.
+- If the current bucket has no usable data or its change is below threshold, no
+  immediate trade is opened; the bot remains enabled and continues monitoring.
+- Repeated /start commands do not open an additional position when one is already open.
 - The original completed 6-hour UTC signal remains the only source of trend
   direction changes. The added hourly reversal prediction has been removed to
   preserve the original strategy behaviour.
