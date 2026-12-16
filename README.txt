@@ -1,46 +1,72 @@
-F&G PAPER TRADING BOT - UPDATED
+F&G PAPER TRADING BOT - HYBRID F&G RISK MANAGEMENT
 
 Files:
 - fng_paper_trader.py
 - requirements.txt
 
-Telegram carry-forward controls:
-- /carry on       Enable same-direction carry-forward.
-- /carry off      Disable carry-forward (default).
-- /carry status   Show current setting.
-- /carry_on       Quick enable alias.
-- /carry_off      Quick disable alias.
+Signal behaviour:
+- New entries continue to use the original completed UTC 6-hour Fear & Greed
+  open-to-close change and the original SIGNAL_THRESHOLD.
+- While a position is open, the bot rechecks the same Fear & Greed prediction
+  using completed 30-minute buckets by default.
+- A valid opposite F&G prediction closes the open position with reason REVERSAL.
+- Neutral 30-minute changes do not close a position.
+- No technical indicators are used for trend prediction.
+- A forming 30-minute bucket is never used. A bucket ending before the trade
+  opened is ignored.
 
-Behaviour:
-- Uses completed UTC 6-hour F&G buckets.
-- When carry-forward is ON, an open LONG is retained only if the next valid
-  signal is LONG; an open SHORT is retained only if the next valid signal is
-  SHORT. Original entry price, position size, SL and TP are unchanged.
-- Opposite or neutral signal closes the existing position with TIME. An
-  opposite valid signal then opens a new position in the new direction.
-- When carry-forward is OFF, an existing position closes with TIME at each
-  new 6-hour boundary before the new signal is evaluated.
-- SL/TP exits always close the position, regardless of carry-forward setting.
-- If SL/TP closes a position between boundaries, the bot waits for the next
-  completed 6-hour signal before considering another entry.
-- Carry-forward setting is persisted in fng_bot_state.json and is shown by
-  Telegram /status.
+Trailing stop:
+- Enabled by default.
+- Activation and distance are configured as ROI percentages on invested margin.
+- The stop only tightens; it never moves away from the market.
+- Trailing exits are recorded as TRAIL.
+- Price monitoring uses REST polling every 10 seconds by default. This is not
+  tick-by-tick execution and actual fills may differ.
+
+Brokerage:
+- Default estimate: 0.05% of notional per side.
+- Entry fee is deducted when a position opens; exit fee is deducted on close.
+- Closed-trade P&L and Telegram reports show net P&L after both fees.
+- Brokerage rate is stored with each position, so changing the setting affects
+  new positions only.
+- Set the brokerage percentage to the actual exchange fee tier before relying
+  on paper results. Funding, spread, taxes and slippage are not included.
 
 Telegram commands:
 /status
+/set_trend_interval 30
+/set_trail_activation 0.5
+/set_trail_distance 0.3
+/trailing_on
+/trailing_off
+/set_brokerage 0.05
 /set_sl 0.2
 /set_tp 5
 /set_size 50
+/set_leverage 10
 /capital 200000
 /start
 /stop
 /carry on
 /carry off
 /carry status
-/carry_on
-/carry_off
+/exit
+/summary
 /reset
 /help
+
+Trend interval:
+- Must be between 5 and 360 minutes, in multiples of 5.
+- Default is 30 minutes.
+
+Trailing defaults:
+- Activation: 0.5% ROI.
+- Distance: 0.3% ROI.
+- Use /trailing_on and /trailing_off to enable or disable.
+
+Brokerage default:
+- 0.05% per side of notional value.
+- Set /set_brokerage 0 to disable fee simulation.
 
 Configuration:
 Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the systemd service environment.
@@ -52,5 +78,7 @@ Install dependencies:
 Run:
   python fng_paper_trader.py
 
-Note: SL/TP checks use REST price polling (default 60 seconds), not tick-by-tick
-execution. Detection can be delayed by the polling interval and API/network delay.
+Important:
+This is a paper-trading implementation. REST price polling, estimated fees,
+spread, slippage and data-provider timing can make simulated results differ
+from live exchange execution. Backtest and paper-trade before using real funds.

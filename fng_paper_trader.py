@@ -50,8 +50,8 @@ PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_curren
 
 # REST polling interval. An SL/TP exit can be detected up to this many seconds
 # after the market crosses the level. This is not tick-by-tick execution.
-PRICE_CHECK_SECONDS = 60
-MAIN_LOOP_SECONDS = 10
+PRICE_CHECK_SECONDS = 10
+MAIN_LOOP_SECONDS = 5
 SIGNAL_THRESHOLD = 0.05
 
 DEFAULTS = {
@@ -62,6 +62,12 @@ DEFAULTS = {
     "tp_pct": 4.0,
     "enabled": True,
     "carry_forward_same_direction": False,
+    "trend_check_minutes": 30,
+    "last_processed_trend_cycle": None,
+    "trailing_enabled": True,
+    "trailing_activation_pct": 0.5,
+    "trailing_distance_pct": 0.3,
+    "brokerage_pct": 0.05,
     "last_fg_change": None,
     "last_check": None,
     "last_processed_cycle": None,
@@ -126,7 +132,11 @@ def get_unrealized_pnl(position, market_price):
         ret = (market_price - entry) / entry
     else:
         ret = (entry - market_price) / entry
-    return size * leverage * ret
+    gross = size * leverage * ret
+    fee_rate = float(position.get("brokerage_pct", state.get("brokerage_pct", 0.05))) / 100.0
+    entry_fee = float(position.get("entry_fee", 0.0))
+    estimated_exit_fee = float(position.get("notional_value", size * leverage)) * fee_rate
+    return gross - entry_fee - estimated_exit_fee
 
 
 def send_telegram_long_message(message, max_length=3500):
@@ -167,6 +177,9 @@ def send_trade_summary():
     tp_count = sum(1 for trade in history if trade.get("reason") == "TP")
     time_count = sum(1 for trade in history if trade.get("reason") == "TIME")
     manual_count = sum(1 for trade in history if trade.get("reason") == "MANUAL")
+    reversal_count = sum(1 for trade in history if trade.get("reason") == "REVERSAL")
+    trail_count = sum(1 for trade in history if trade.get("reason") == "TRAIL")
+    total_fees = sum(float(trade.get("total_fees", 0.0)) for trade in history)
 
     lines = [
         "<b>F&amp;G Bot — Complete Trade Summary</b>",
@@ -176,7 +189,8 @@ def send_trade_summary():
         f"Total realized P&amp;L: {total_pnl:+,.2f}",
         f"Current capital: {capital:,.2f}",
         f"Change from default capital ({initial_capital:,.2f}): {capital - initial_capital:+,.2f}",
-        f"Exit reasons — SL: {sl_count} | TP: {tp_count} | TIME: {time_count} | MANUAL: {manual_count}",
+        f"Exit reasons — SL: {sl_count} | TRAIL: {trail_count} | TP: {tp_count} | REVERSAL: {reversal_count} | TIME: {time_count} | MANUAL: {manual_count}",
+        f"Total brokerage charged: {total_fees:,.2f}",
     ]
     if not history:
         lines.append("\nNo closed trades recorded yet.")
@@ -232,6 +246,9 @@ def handle_telegram_command(text):
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
+                f"F&G recheck: every {state.get('trend_check_minutes', 30)} minutes\n"
+                f"Trailing: {'ON' if state.get('trailing_enabled', True) else 'OFF'} | Activation: {state.get('trailing_activation_pct', 0.5)}% ROI | Distance: {state.get('trailing_distance_pct', 0.3)}% ROI\n"
+                f"Brokerage: {state.get('brokerage_pct', 0.05)}% per side\n"
                 f"Last F&amp;G change: {state.get('last_fg_change')}\n"
                 f"Last processed cycle: {format_ist(state.get('last_processed_cycle')) if state.get('last_processed_cycle') else 'Not yet'}\n"
                 f"Current BTC price: {'$' + format(price, ',.2f') if price is not None else 'Unavailable'}\n"
@@ -265,7 +282,9 @@ def handle_telegram_command(text):
                 msg += "\nNo open position"
         send_telegram(msg)
 
-    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital") and len(parts) > 1:
+    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital",
+                 "/set_trail_activation", "/set_trail_distance", "/set_brokerage",
+                 "/set_trend_interval") and len(parts) > 1:
         try:
             value = float(parts[1])
             if cmd == "/set_sl":
@@ -283,6 +302,26 @@ def handle_telegram_command(text):
                     raise ValueError("Trade size must be greater than 0 and at most 100")
                 state["trade_pct"] = value
                 label = f"Trade size set to {value}% of capital"
+            elif cmd == "/set_trail_activation":
+                if not 0 < value <= 100:
+                    raise ValueError("Trailing activation must be > 0 and <= 100")
+                state["trailing_activation_pct"] = value
+                label = f"Trailing activation set to {value}% ROI"
+            elif cmd == "/set_trail_distance":
+                if not 0 < value <= 50:
+                    raise ValueError("Trailing distance must be > 0 and <= 50")
+                state["trailing_distance_pct"] = value
+                label = f"Trailing distance set to {value}% ROI"
+            elif cmd == "/set_brokerage":
+                if not 0 <= value <= 5:
+                    raise ValueError("Brokerage must be between 0 and 5% per side")
+                state["brokerage_pct"] = value
+                label = f"Brokerage set to {value}% per side (new trades)"
+            elif cmd == "/set_trend_interval":
+                if not 5 <= value <= 360 or value % 5 != 0:
+                    raise ValueError("Trend interval must be 5–360 minutes in multiples of 5")
+                state["trend_check_minutes"] = int(value)
+                label = f"F&G recheck interval set to {int(value)} minutes"
             elif cmd == "/set_leverage":
                 if not 1 <= value <= 125:
                     raise ValueError("Leverage must be between 1x and 125x")
@@ -307,6 +346,12 @@ def handle_telegram_command(text):
         state["enabled"] = False
         save_state()
         send_telegram("New trades disabled. Existing positions will still be monitored and closed by SL/TP or at the next 6-hour boundary.")
+
+    elif cmd in ("/trailing_on", "/trailing_off"):
+        enabled = cmd == "/trailing_on"
+        state["trailing_enabled"] = enabled
+        save_state()
+        send_telegram(f"Trailing stop is now {'ON' if enabled else 'OFF'}.")
 
     elif cmd in ("/carry_on", "/carry_off"):
         enabled = cmd == "/carry_on"
@@ -358,6 +403,11 @@ def handle_telegram_command(text):
             "/set_tp 5 - set take profit % of position\n"
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
+            "/set_trend_interval 30 - F&G recheck interval in minutes\n"
+            "/set_trail_activation 0.5 - trailing activation threshold (% ROI)\n"
+            "/set_trail_distance 0.3 - trailing stop distance (% ROI)\n"
+            "/trailing_on or /trailing_off - enable/disable trailing stop\n"
+            "/set_brokerage 0.05 - brokerage percentage per side\n"
             "/capital 200000 - set capital\n"
             "/start - enable new trades\n"
             "/stop - disable new trades (position monitoring continues)\n"
@@ -405,11 +455,8 @@ def current_utc_bucket_start(now=None):
     return now.replace(hour=hour_bucket, minute=0, second=0, microsecond=0)
 
 
-def get_latest_completed_fg_bucket():
-    """
-    Return (bucket_key, F&G change) for the latest fully completed UTC 6h bucket.
-    The currently forming bucket is never used as a signal.
-    """
+def get_latest_completed_fg_bucket(interval_minutes=360):
+    """Return the same F&G open-to-close signal for a completed UTC bucket."""
     try:
         response = session.get(API_URL, timeout=20)
         response.raise_for_status()
@@ -423,14 +470,13 @@ def get_latest_completed_fg_bucket():
             if not timestamp:
                 continue
             dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(timezone.utc)
-            bucket_hour = (dt.hour // 6) * 6
-            bucket_start = dt.replace(hour=bucket_hour, minute=0, second=0, microsecond=0)
+            seconds = int(interval_minutes) * 60
+            bucket_epoch = (int(dt.timestamp()) // seconds) * seconds
+            bucket_start = datetime.fromtimestamp(bucket_epoch, tz=timezone.utc)
             buckets.setdefault(bucket_start, []).append(row)
 
-        # A bucket is complete only when its start is earlier than the current
-        # UTC 6-hour bucket start.
-        current_bucket = current_utc_bucket_start()
-        completed = [key for key in buckets if key < current_bucket]
+        now_utc = datetime.now(timezone.utc)
+        completed = [key for key in buckets if key + timedelta(minutes=interval_minutes) <= now_utc]
         if not completed:
             return None
 
@@ -476,6 +522,7 @@ def open_trade(direction, entry_price, cycle_key):
             tp_price = entry_price * (1.0 - tp_fraction)
 
         state["last_processed_cycle"] = cycle_key
+        state["capital"] -= notional_value * (float(state.get("brokerage_pct", 0.05)) / 100.0)
         state["position"] = {
             "direction": direction,
             "entry_price": entry_price,
@@ -484,6 +531,11 @@ def open_trade(direction, entry_price, cycle_key):
             "notional_value": notional_value,
             "sl_price": sl_price,
             "tp_price": tp_price,
+            "peak_price": entry_price,
+            "trough_price": entry_price,
+            "trailing_active": False,
+            "brokerage_pct": float(state.get("brokerage_pct", 0.05)),
+            "entry_fee": notional_value * (float(state.get("brokerage_pct", 0.05)) / 100.0),
             "opened_at": datetime.now(timezone.utc).isoformat(),
             "cycle_key": cycle_key
         }
@@ -516,13 +568,22 @@ def close_trade(reason, exit_price):
         else:
             trade_return = (entry - exit_price) / entry
 
-        pnl = size * leverage * trade_return
-        state["capital"] += pnl
+        gross_pnl = size * leverage * trade_return
+        notional = float(pos.get("notional_value", size * leverage))
+        exit_fee = notional * (float(pos.get("brokerage_pct", state.get("brokerage_pct", 0.05))) / 100.0)
+        entry_fee = float(pos.get("entry_fee", 0.0))
+        pnl = gross_pnl - entry_fee - exit_fee
+        # Entry fee was deducted at entry; deduct the exit fee now.
+        state["capital"] += gross_pnl - exit_fee
         state["position"] = None
         state["equity_history"].append({
             "time": datetime.now(timezone.utc).isoformat(),
             "capital": state["capital"],
             "pnl": pnl,
+            "gross_pnl": gross_pnl,
+            "entry_fee": entry_fee,
+            "exit_fee": exit_fee,
+            "total_fees": entry_fee + exit_fee,
             "reason": reason,
             "direction": direction,
             "entry_price": entry,
@@ -535,7 +596,9 @@ def close_trade(reason, exit_price):
     send_telegram(
         f"<b>Closed {direction} ({reason})</b>\n"
         f"Entry: ${entry:,.2f} → Exit: ${exit_price:,.2f}\n"
-        f"PnL: {pnl:+,.2f}\n"
+        f"Gross PnL: {gross_pnl:+,.2f}\n"
+        f"Brokerage: {entry_fee + exit_fee:,.2f}\n"
+        f"Net PnL: {pnl:+,.2f}\n"
         f"New capital: {new_capital:,.2f}\n"
         f"Closed: {datetime.now(IST).strftime('%d-%m-%Y %I:%M:%S %p IST')}"
     )
@@ -546,23 +609,74 @@ def check_open_position(price=None):
     pos = state.get("position")
     if not pos:
         return
-
     if price is None:
         price = get_btc_price()
     if price is None:
         return
-
     direction = pos["direction"]
+    leverage = float(pos.get("leverage", 1.0))
+    entry = float(pos["entry_price"])
+    if state.get("trailing_enabled", True):
+        activation = float(state.get("trailing_activation_pct", 0.5)) / 100.0
+        distance = float(state.get("trailing_distance_pct", 0.3)) / 100.0
+        if direction == "LONG":
+            pos["peak_price"] = max(float(pos.get("peak_price", entry)), price)
+            roi = ((price - entry) / entry) * leverage
+            if roi >= activation:
+                pos["trailing_active"] = True
+                pos["sl_price"] = max(float(pos["sl_price"]), float(pos["peak_price"]) * (1 - distance / leverage))
+        else:
+            pos["trough_price"] = min(float(pos.get("trough_price", entry)), price)
+            roi = ((entry - price) / entry) * leverage
+            if roi >= activation:
+                pos["trailing_active"] = True
+                pos["sl_price"] = min(float(pos["sl_price"]), float(pos["trough_price"]) * (1 + distance / leverage))
+        save_state()
     sl = float(pos["sl_price"])
     tp = float(pos["tp_price"])
-
     hit_sl = (direction == "LONG" and price <= sl) or (direction == "SHORT" and price >= sl)
     hit_tp = (direction == "LONG" and price >= tp) or (direction == "SHORT" and price <= tp)
-
     if hit_sl:
-        close_trade("SL", price)
+        close_trade("TRAIL" if pos.get("trailing_active") else "SL", price)
     elif hit_tp:
         close_trade("TP", price)
+
+
+def process_intracycle_reversal():
+    """Use the existing F&G delta prediction on each completed 30-minute bucket."""
+    pos = state.get("position")
+    if not pos:
+        return
+    interval = int(state.get("trend_check_minutes", 30))
+    latest = get_latest_completed_fg_bucket(interval)
+    if latest is None:
+        return
+    bucket_key, fg_change = latest
+    if state.get("last_processed_trend_cycle") == bucket_key:
+        return
+    opened_at = datetime.fromisoformat(pos["opened_at"].replace("Z", "+00:00"))
+    bucket_end = bucket_key + timedelta(minutes=interval)
+    if bucket_end <= opened_at:
+        state["last_processed_trend_cycle"] = bucket_key
+        save_state()
+        return
+    if abs(fg_change) >= SIGNAL_THRESHOLD:
+        predicted = "SHORT" if fg_change < 0 else "LONG"
+        if predicted != pos.get("direction"):
+            price = get_btc_price()
+            if price is None:
+                return
+            send_telegram(
+                f"<b>F&amp;G REVERSAL DETECTED</b>\n"
+                f"Current: {pos['direction']} | New prediction: {predicted}\n"
+                f"30-minute F&amp;G change: {fg_change:+.2f}\nClosing position."
+            )
+            close_trade("REVERSAL", price)
+
+    state["last_processed_trend_cycle"] = bucket_key
+    state["last_intracycle_fg_change"] = fg_change
+    state["last_intracycle_check"] = datetime.now(timezone.utc).isoformat()
+    save_state()
 
 
 def process_new_completed_cycle():
@@ -668,7 +782,8 @@ def main():
     print("F&G Paper Trading Bot started")
     send_telegram(
         "F&amp;G Paper Trading Bot started. "
-        "Signals use completed UTC 6-hour cycles. Carry-forward is "
+        "Entries use completed 6-hour F&G cycles; open positions are rechecked "
+        f"every {state.get('trend_check_minutes', 30)} minutes using completed F&G buckets. Carry-forward is "
         f"{'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}. "
         "Use /help for commands."
     )
@@ -678,6 +793,7 @@ def main():
 
     last_price_check = 0.0
     last_cycle_check = 0.0
+    last_trend_check = 0.0
 
     while True:
         try:
@@ -689,7 +805,13 @@ def main():
                 process_new_completed_cycle()
                 last_cycle_check = now_mono
 
-            # Continue monitoring an open position regardless of /start or /stop.
+            # Recheck F&G direction during the trade; never use a forming bucket.
+            trend_interval = max(60, int(state.get("trend_check_minutes", 30)) * 60)
+            if state.get("position") and now_mono - last_trend_check >= trend_interval:
+                process_intracycle_reversal()
+                last_trend_check = now_mono
+
+            # Monitor SL/TP/trailing independently of new-entry enablement.
             if state.get("position") and now_mono - last_price_check >= PRICE_CHECK_SECONDS:
                 check_open_position()
                 last_price_check = now_mono
