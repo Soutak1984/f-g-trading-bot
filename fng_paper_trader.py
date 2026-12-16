@@ -547,6 +547,9 @@ def process_immediate_start_trade():
     cycle_key, fg_change = latest
     state["last_fg_change"] = fg_change
     state["last_check"] = datetime.now(timezone.utc).isoformat()
+    # Mark this in-progress bucket as evaluated so the scheduler does not
+    # immediately act on a stale, older completed bucket after /start.
+    state["last_processed_cycle"] = cycle_key
 
     if abs(fg_change) < SIGNAL_THRESHOLD:
         save_state()
