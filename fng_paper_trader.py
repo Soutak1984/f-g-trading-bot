@@ -650,6 +650,12 @@ def process_intracycle_reversal():
     bucket_key, fg_change = latest
     if state.get("last_processed_trend_cycle") == bucket_key:
         return
+    opened_at = datetime.fromisoformat(pos["opened_at"].replace("Z", "+00:00"))
+    bucket_end = bucket_key + timedelta(minutes=interval)
+    if bucket_end <= opened_at:
+        state["last_processed_trend_cycle"] = bucket_key
+        save_state()
+        return
     state["last_processed_trend_cycle"] = bucket_key
     state["last_intracycle_fg_change"] = fg_change
     save_state()
@@ -660,9 +666,9 @@ def process_intracycle_reversal():
         price = get_btc_price()
         if price is not None:
             send_telegram(
-                f"<b>F&amp;G REVERSAL DETECTED</b>\\n"
-                f"Current: {pos['direction']} | New prediction: {predicted}\\n"
-                f"30-minute F&amp;G change: {fg_change:+.2f}\\nClosing position."
+                f"<b>F&amp;G REVERSAL DETECTED</b>\n"
+                f"Current: {pos['direction']} | New prediction: {predicted}\n"
+                f"30-minute F&amp;G change: {fg_change:+.2f}\nClosing position."
             )
             close_trade("REVERSAL", price)
 
