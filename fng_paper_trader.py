@@ -538,9 +538,14 @@ def process_immediate_start_trade():
 
     latest = get_current_6h_fg_signal()
     if latest is None:
+        # Do not let the scheduler enter from an older completed signal when
+        # /start could not obtain data for the current forming bucket.
+        state["last_processed_cycle"] = current_utc_bucket_start().isoformat()
+        save_state()
         send_telegram(
             "Bot enabled, but no current 6-hour F&G data is available yet. "
-            "No trade was opened; the bot will continue checking completed 6-hour cycles."
+            "No immediate trade was opened; the bot will wait for fresh current-bucket data "
+            "or the next completed 6-hour cycle."
         )
         return
 
@@ -550,9 +555,9 @@ def process_immediate_start_trade():
     # Mark this in-progress bucket as evaluated so the scheduler does not
     # immediately act on a stale, older completed bucket after /start.
     state["last_processed_cycle"] = cycle_key
+    save_state()
 
     if abs(fg_change) < SIGNAL_THRESHOLD:
-        save_state()
         send_telegram(
             f"Bot enabled. Current 6-hour F&G change is {fg_change:+.2f}, "
             f"below the {SIGNAL_THRESHOLD:.2f} threshold. No immediate trade opened; "
