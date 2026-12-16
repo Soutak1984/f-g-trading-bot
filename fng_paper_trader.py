@@ -132,7 +132,11 @@ def get_unrealized_pnl(position, market_price):
         ret = (market_price - entry) / entry
     else:
         ret = (entry - market_price) / entry
-    return size * leverage * ret
+    gross = size * leverage * ret
+    fee_rate = float(position.get("brokerage_pct", state.get("brokerage_pct", 0.05))) / 100.0
+    entry_fee = float(position.get("entry_fee", 0.0))
+    estimated_exit_fee = float(position.get("notional_value", size * leverage)) * fee_rate
+    return gross - entry_fee - estimated_exit_fee
 
 
 def send_telegram_long_message(message, max_length=3500):
@@ -238,6 +242,9 @@ def handle_telegram_command(text):
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
+                f"F&G recheck: every {state.get('trend_check_minutes', 30)} minutes\n"
+                f"Trailing: {'ON' if state.get('trailing_enabled', True) else 'OFF'} | Activation: {state.get('trailing_activation_pct', 0.5)}% ROI | Distance: {state.get('trailing_distance_pct', 0.3)}% ROI\n"
+                f"Brokerage: {state.get('brokerage_pct', 0.05)}% per side\n"
                 f"Last F&amp;G change: {state.get('last_fg_change')}\n"
                 f"Last processed cycle: {format_ist(state.get('last_processed_cycle')) if state.get('last_processed_cycle') else 'Not yet'}\n"
                 f"Current BTC price: {'$' + format(price, ',.2f') if price is not None else 'Unavailable'}\n"
@@ -271,7 +278,9 @@ def handle_telegram_command(text):
                 msg += "\nNo open position"
         send_telegram(msg)
 
-    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital") and len(parts) > 1:
+    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital",
+                 "/set_trail_activation", "/set_trail_distance", "/set_brokerage",
+                 "/set_trend_interval") and len(parts) > 1:
         try:
             value = float(parts[1])
             if cmd == "/set_sl":
@@ -289,6 +298,26 @@ def handle_telegram_command(text):
                     raise ValueError("Trade size must be greater than 0 and at most 100")
                 state["trade_pct"] = value
                 label = f"Trade size set to {value}% of capital"
+            elif cmd == "/set_trail_activation":
+                if not 0 < value <= 100:
+                    raise ValueError("Trailing activation must be > 0 and <= 100")
+                state["trailing_activation_pct"] = value
+                label = f"Trailing activation set to {value}% ROI"
+            elif cmd == "/set_trail_distance":
+                if not 0 < value <= 50:
+                    raise ValueError("Trailing distance must be > 0 and <= 50")
+                state["trailing_distance_pct"] = value
+                label = f"Trailing distance set to {value}% ROI"
+            elif cmd == "/set_brokerage":
+                if not 0 <= value <= 5:
+                    raise ValueError("Brokerage must be between 0 and 5% per side")
+                state["brokerage_pct"] = value
+                label = f"Brokerage set to {value}% per side (new trades)"
+            elif cmd == "/set_trend_interval":
+                if not 5 <= value <= 360 or value % 5 != 0:
+                    raise ValueError("Trend interval must be 5–360 minutes in multiples of 5")
+                state["trend_check_minutes"] = int(value)
+                label = f"F&G recheck interval set to {int(value)} minutes"
             elif cmd == "/set_leverage":
                 if not 1 <= value <= 125:
                     raise ValueError("Leverage must be between 1x and 125x")
@@ -313,6 +342,12 @@ def handle_telegram_command(text):
         state["enabled"] = False
         save_state()
         send_telegram("New trades disabled. Existing positions will still be monitored and closed by SL/TP or at the next 6-hour boundary.")
+
+    elif cmd in ("/trailing_on", "/trailing_off"):
+        enabled = cmd == "/trailing_on"
+        state["trailing_enabled"] = enabled
+        save_state()
+        send_telegram(f"Trailing stop is now {'ON' if enabled else 'OFF'}.")
 
     elif cmd in ("/carry_on", "/carry_off"):
         enabled = cmd == "/carry_on"
@@ -364,6 +399,11 @@ def handle_telegram_command(text):
             "/set_tp 5 - set take profit % of position\n"
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
+            "/set_trend_interval 30 - F&G recheck interval in minutes\n"
+            "/set_trail_activation 0.5 - trailing activation threshold (% ROI)\n"
+            "/set_trail_distance 0.3 - trailing stop distance (% ROI)\n"
+            "/trailing_on or /trailing_off - enable/disable trailing stop\n"
+            "/set_brokerage 0.05 - brokerage percentage per side\n"
             "/capital 200000 - set capital\n"
             "/start - enable new trades\n"
             "/stop - disable new trades (position monitoring continues)\n"
@@ -490,6 +530,7 @@ def open_trade(direction, entry_price, cycle_key):
             "peak_price": entry_price,
             "trough_price": entry_price,
             "trailing_active": False,
+            "brokerage_pct": float(state.get("brokerage_pct", 0.05)),
             "entry_fee": notional_value * (float(state.get("brokerage_pct", 0.05)) / 100.0),
             "opened_at": datetime.now(timezone.utc).isoformat(),
             "cycle_key": cycle_key
@@ -525,7 +566,7 @@ def close_trade(reason, exit_price):
 
         gross_pnl = size * leverage * trade_return
         notional = float(pos.get("notional_value", size * leverage))
-        exit_fee = notional * (float(state.get("brokerage_pct", 0.05)) / 100.0)
+        exit_fee = notional * (float(pos.get("brokerage_pct", state.get("brokerage_pct", 0.05))) / 100.0)
         entry_fee = float(pos.get("entry_fee", 0.0))
         pnl = gross_pnl - entry_fee - exit_fee
         # Entry fee was deducted at entry; deduct the exit fee now.
