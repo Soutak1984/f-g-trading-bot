@@ -177,6 +177,9 @@ def send_trade_summary():
     tp_count = sum(1 for trade in history if trade.get("reason") == "TP")
     time_count = sum(1 for trade in history if trade.get("reason") == "TIME")
     manual_count = sum(1 for trade in history if trade.get("reason") == "MANUAL")
+    reversal_count = sum(1 for trade in history if trade.get("reason") == "REVERSAL")
+    trail_count = sum(1 for trade in history if trade.get("reason") == "TRAIL")
+    total_fees = sum(float(trade.get("total_fees", 0.0)) for trade in history)
 
     lines = [
         "<b>F&amp;G Bot — Complete Trade Summary</b>",
@@ -186,7 +189,8 @@ def send_trade_summary():
         f"Total realized P&amp;L: {total_pnl:+,.2f}",
         f"Current capital: {capital:,.2f}",
         f"Change from default capital ({initial_capital:,.2f}): {capital - initial_capital:+,.2f}",
-        f"Exit reasons — SL: {sl_count} | TP: {tp_count} | TIME: {time_count} | MANUAL: {manual_count}",
+        f"Exit reasons — SL: {sl_count} | TRAIL: {trail_count} | TP: {tp_count} | REVERSAL: {reversal_count} | TIME: {time_count} | MANUAL: {manual_count}",
+        f"Total brokerage charged: {total_fees:,.2f}",
     ]
     if not history:
         lines.append("\nNo closed trades recorded yet.")
@@ -656,21 +660,23 @@ def process_intracycle_reversal():
         state["last_processed_trend_cycle"] = bucket_key
         save_state()
         return
-    state["last_processed_trend_cycle"] = bucket_key
-    state["last_intracycle_fg_change"] = fg_change
-    save_state()
-    if abs(fg_change) < SIGNAL_THRESHOLD:
-        return
-    predicted = "SHORT" if fg_change < 0 else "LONG"
-    if predicted != pos.get("direction"):
-        price = get_btc_price()
-        if price is not None:
+    if abs(fg_change) >= SIGNAL_THRESHOLD:
+        predicted = "SHORT" if fg_change < 0 else "LONG"
+        if predicted != pos.get("direction"):
+            price = get_btc_price()
+            if price is None:
+                return
             send_telegram(
                 f"<b>F&amp;G REVERSAL DETECTED</b>\n"
                 f"Current: {pos['direction']} | New prediction: {predicted}\n"
                 f"30-minute F&amp;G change: {fg_change:+.2f}\nClosing position."
             )
             close_trade("REVERSAL", price)
+
+    state["last_processed_trend_cycle"] = bucket_key
+    state["last_intracycle_fg_change"] = fg_change
+    state["last_intracycle_check"] = datetime.now(timezone.utc).isoformat()
+    save_state()
 
 
 def process_new_completed_cycle():
@@ -776,7 +782,8 @@ def main():
     print("F&G Paper Trading Bot started")
     send_telegram(
         "F&amp;G Paper Trading Bot started. "
-        "Signals use completed UTC 6-hour cycles. Carry-forward is "
+        "Entries use completed 6-hour F&G cycles; open positions are rechecked "
+        f"every {state.get('trend_check_minutes', 30)} minutes using completed F&G buckets. Carry-forward is "
         f"{'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}. "
         "Use /help for commands."
     )
