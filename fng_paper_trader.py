@@ -391,7 +391,7 @@ def handle_telegram_command(text):
     elif cmd == "/help":
         send_telegram(
             "<b>Commands</b>\n"
-            "/status - current BTC price, position and unrealized P&amp;L\n"            "/exit - manually close the current open position at market price\n"
+            "/status - current BTC price, current F&G change, position and unrealized P&amp;L\n"            "/exit - manually close the current open position at market price\n"
             "/summary - complete closed-trade statistics and trade history\n"
             "/set_sl 0.2 - set stop loss % of position\n"
             "/set_tp 5 - set take profit % of position\n"
