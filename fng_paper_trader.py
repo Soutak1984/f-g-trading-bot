@@ -234,6 +234,7 @@ def handle_telegram_command(text):
 
     elif cmd == "/status":
         price = get_btc_price()
+        current_fg = get_current_6h_fg_signal()
         with state_lock:
             pos = state.get("position")
             msg = (
@@ -247,6 +248,7 @@ def handle_telegram_command(text):
                 f"Trailing: {'ON' if state.get('trailing_enabled', True) else 'OFF'} | Activation: {state.get('trailing_activation_pct', 0.5)}% ROI | Distance: {state.get('trailing_distance_pct', 0.3)}% ROI\n"
                 f"Brokerage: {state.get('brokerage_pct', 0.05)}% per side\n"
                 f"Last F&amp;G change: {state.get('last_fg_change')}\n"
+                f"Current F&amp;G change (forming 6h): {format_current_fg_status(current_fg)}\n"
                 f"Last processed cycle: {format_ist(state.get('last_processed_cycle')) if state.get('last_processed_cycle') else 'Not yet'}\n"
                 f"Current BTC price: {'$' + format(price, ',.2f') if price is not None else 'Unavailable'}\n"
             )
@@ -490,6 +492,17 @@ def get_latest_completed_fg_bucket():
         return None
 
 
+def format_current_fg_status(signal):
+    """Format the current forming 6-hour F&G delta for /status."""
+    if signal is None:
+        return "Unavailable"
+    _, change = signal
+    if abs(change) < SIGNAL_THRESHOLD:
+        return f"{change:+.2f} (below {SIGNAL_THRESHOLD:.2f} threshold)"
+    direction = "LONG bias" if change > 0 else "SHORT bias"
+    return f"{change:+.2f} ({direction})"
+
+
 def get_current_6h_fg_signal():
     """
     Return the current forming UTC 6-hour bucket's open-to-latest-close F&G
@@ -578,13 +591,36 @@ def process_immediate_start_trade():
     )
 
 def get_btc_price():
-    try:
-        response = session.get(PRICE_API, timeout=10)
-        response.raise_for_status()
-        return float(response.json()["bitcoin"]["usd"])
-    except Exception as exc:
-        print("Price error:", exc)
-        return None
+    """
+    Get BTC/USD from CoinGecko first, then fall back to independent public
+    spot-price endpoints if CoinGecko is rate-limited or unavailable.
+    """
+    providers = [
+        ("CoinGecko", PRICE_API, lambda data: data["bitcoin"]["usd"]),
+        ("Binance", "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
+         lambda data: data["price"]),
+        ("Kraken", "https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
+         lambda data: next(iter(data["result"].values()))["c"][0]),
+        ("Coinbase", "https://api.coinbase.com/v2/prices/BTC-USD/spot",
+         lambda data: data["data"]["amount"]),
+    ]
+
+    errors = []
+    for provider, url, extract_price in providers:
+        try:
+            response = session.get(url, timeout=7)
+            response.raise_for_status()
+            price = float(extract_price(response.json()))
+            if not (price > 0 and price < float("inf")):
+                raise ValueError(f"invalid BTC price: {price}")
+            if provider != "CoinGecko":
+                print(f"BTC price fallback succeeded: {provider}")
+            return price
+        except Exception as exc:
+            errors.append(f"{provider}: {exc}")
+
+    print("All BTC price providers failed: " + " | ".join(errors))
+    return None
 
 
 # ==================== TRADING LOGIC ====================
