@@ -50,7 +50,7 @@ PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_curren
 
 # REST polling interval. An SL/TP exit can be detected up to this many seconds
 # after the market crosses the level. This is not tick-by-tick execution.
-PRICE_CHECK_SECONDS = 10
+PRICE_CHECK_SECONDS = 60
 MAIN_LOOP_SECONDS = 5
 SIGNAL_THRESHOLD = 0.05
 
@@ -591,36 +591,17 @@ def process_immediate_start_trade():
     )
 
 def get_btc_price():
-    """
-    Get BTC/USD from CoinGecko first, then fall back to independent public
-    spot-price endpoints if CoinGecko is rate-limited or unavailable.
-    """
-    providers = [
-        ("CoinGecko", PRICE_API, lambda data: data["bitcoin"]["usd"]),
-        ("Binance", "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
-         lambda data: data["price"]),
-        ("Kraken", "https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
-         lambda data: next(iter(data["result"].values()))["c"][0]),
-        ("Coinbase", "https://api.coinbase.com/v2/prices/BTC-USD/spot",
-         lambda data: data["data"]["amount"]),
-    ]
-
-    errors = []
-    for provider, url, extract_price in providers:
-        try:
-            response = session.get(url, timeout=7)
-            response.raise_for_status()
-            price = float(extract_price(response.json()))
-            if not (price > 0 and price < float("inf")):
-                raise ValueError(f"invalid BTC price: {price}")
-            if provider != "CoinGecko":
-                print(f"BTC price fallback succeeded: {provider}")
-            return price
-        except Exception as exc:
-            errors.append(f"{provider}: {exc}")
-
-    print("All BTC price providers failed: " + " | ".join(errors))
-    return None
+    """Fetch BTC/USD only from the configured CoinGecko source."""
+    try:
+        response = session.get(PRICE_API, timeout=10)
+        response.raise_for_status()
+        price = float(response.json()["bitcoin"]["usd"])
+        if price <= 0:
+            raise ValueError(f"invalid BTC price: {price}")
+        return price
+    except Exception as exc:
+        print("CoinGecko price error:", exc)
+        return None
 
 
 # ==================== TRADING LOGIC ====================
