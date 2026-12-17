@@ -63,7 +63,6 @@ DEFAULTS = {
     "enabled": True,
     "carry_forward_same_direction": False,
     "trailing_enabled": True,
-    "trailing_activation_pct": 0.5,
     "trailing_distance_pct": 0.3,
     "brokerage_pct": 0.05,
     "last_fg_change": None,
@@ -245,7 +244,7 @@ def handle_telegram_command(text):
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
-                f"Trailing: {'ON' if state.get('trailing_enabled', True) else 'OFF'} | Activation: {state.get('trailing_activation_pct', 0.5)}% ROI | Distance: {state.get('trailing_distance_pct', 0.3)}% ROI\n"
+                f"Trailing: {'ON' if state.get('trailing_enabled', True) else 'OFF'} | F&G falling only | Distance: {state.get('trailing_distance_pct', 0.3)}% ROI\n"
                 f"Brokerage: {state.get('brokerage_pct', 0.05)}% per side\n"
                 f"Last F&amp;G change: {state.get('last_fg_change')}\n"
                 f"Current F&amp;G change (forming 6h): {format_current_fg_status(current_fg)}\n"
@@ -282,7 +281,7 @@ def handle_telegram_command(text):
         send_telegram(msg)
 
     elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital",
-                 "/set_trail_activation", "/set_trail_distance", "/set_brokerage") and len(parts) > 1:
+                 "/set_trail_distance", "/set_brokerage") and len(parts) > 1:
         try:
             value = float(parts[1])
             if cmd == "/set_sl":
@@ -300,11 +299,6 @@ def handle_telegram_command(text):
                     raise ValueError("Trade size must be greater than 0 and at most 100")
                 state["trade_pct"] = value
                 label = f"Trade size set to {value}% of capital"
-            elif cmd == "/set_trail_activation":
-                if not 0 < value <= 100:
-                    raise ValueError("Trailing activation must be > 0 and <= 100")
-                state["trailing_activation_pct"] = value
-                label = f"Trailing activation set to {value}% ROI"
             elif cmd == "/set_trail_distance":
                 if not 0 < value <= 50:
                     raise ValueError("Trailing distance must be > 0 and <= 50")
@@ -398,7 +392,7 @@ def handle_telegram_command(text):
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
 
-            "/set_trail_activation 0.5 - trailing activation threshold (% ROI)\n"
+
             "/set_trail_distance 0.3 - trailing stop distance (% ROI)\n"
             "/trailing_on or /trailing_off - enable/disable trailing stop\n"
             "/set_brokerage 0.05 - brokerage percentage per side\n"
@@ -770,27 +764,22 @@ def check_open_position(price=None):
             pos["trailing_fg_trend"] = fg_trend
 
         if fg_trend == "FALLING":
-            activation = float(state.get("trailing_activation_pct", 0.5)) / 100.0
+            # Falling F&G is the sole trailing activation condition; no ROI threshold.
+            pos["trailing_active"] = True
             distance = float(state.get("trailing_distance_pct", 0.3)) / 100.0
 
             if direction == "LONG":
                 pos["peak_price"] = max(float(pos.get("peak_price", entry)), price)
-                roi = ((price - entry) / entry) * leverage
-                if roi >= activation:
-                    pos["trailing_active"] = True
-                    pos["sl_price"] = max(
-                        float(pos["sl_price"]),
-                        float(pos["peak_price"]) * (1 - distance / leverage)
-                    )
+                pos["sl_price"] = max(
+                    float(pos["sl_price"]),
+                    float(pos["peak_price"]) * (1 - distance / leverage)
+                )
             else:
                 pos["trough_price"] = min(float(pos.get("trough_price", entry)), price)
-                roi = ((entry - price) / entry) * leverage
-                if roi >= activation:
-                    pos["trailing_active"] = True
-                    pos["sl_price"] = min(
-                        float(pos["sl_price"]),
-                        float(pos["trough_price"]) * (1 + distance / leverage)
-                    )
+                pos["sl_price"] = min(
+                    float(pos["sl_price"]),
+                    float(pos["trough_price"]) * (1 + distance / leverage)
+                )
         save_state()
 
     # Fixed SL/TP and any already-established trailing SL remain active
