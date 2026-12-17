@@ -681,9 +681,11 @@ def open_trade(direction, entry_price, cycle_key):
         size_value = state["capital"] * (state["trade_pct"] / 100.0)  # invested margin
         leverage = float(state.get("leverage", 1.0))
         notional_value = size_value * leverage
-        # SL/TP are returns on invested margin; leverage scales the exposure.
-        sl_fraction = (state["sl_pct"] / 100.0) / leverage
-        tp_fraction = (state["tp_pct"] / 100.0) / leverage
+        # SL/TP percentages are measured against the full notional trade value.
+        # Therefore the required market-price move is the configured percentage,
+        # independent of leverage; leverage scales the resulting P&L in currency.
+        sl_fraction = state["sl_pct"] / 100.0
+        tp_fraction = state["tp_pct"] / 100.0
 
         if direction == "LONG":
             sl_price = entry_price * (1.0 - sl_fraction)
