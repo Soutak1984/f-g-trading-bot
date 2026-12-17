@@ -121,6 +121,47 @@ def send_telegram(message):
         print("Telegram error:", exc)
 
 
+
+def register_telegram_commands():
+    """Publish bot commands so Telegram shows them in the chat's command menu."""
+    if not TELEGRAM_TOKEN:
+        return
+    commands = [
+        {"command": "start", "description": "Enable trading and evaluate current F&G"},
+        {"command": "stop", "description": "Disable new trades"},
+        {"command": "status", "description": "Show bot, BTC, F&G and position status"},
+        {"command": "exit", "description": "Close the open position at market"},
+        {"command": "summary", "description": "Show complete trading summary"},
+        {"command": "set_sl", "description": "Set stop loss percentage"},
+        {"command": "set_tp", "description": "Set take profit percentage"},
+        {"command": "set_size", "description": "Set trade size percentage"},
+        {"command": "set_leverage", "description": "Set leverage for new positions"},
+        {"command": "set_trail_distance", "description": "Set trailing stop distance"},
+        {"command": "trailing_on", "description": "Enable F&G-gated trailing stop"},
+        {"command": "trailing_off", "description": "Disable trailing stop"},
+        {"command": "set_brokerage", "description": "Set brokerage percentage per side"},
+        {"command": "capital", "description": "Set trading capital"},
+        {"command": "carry_on", "description": "Enable same-direction carry forward"},
+        {"command": "carry_off", "description": "Disable carry forward"},
+        {"command": "carry", "description": "Show or change carry-forward setting"},
+        {"command": "reset", "description": "Reset capital and close any open position"},
+        {"command": "help", "description": "Show all bot commands"},
+    ]
+    try:
+        response = session.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setMyCommands",
+            json={"commands": commands},
+            timeout=10
+        )
+        response.raise_for_status()
+        result = response.json()
+        if result.get("ok"):
+            print("Telegram command menu registered.")
+        else:
+            print("Telegram command menu registration failed:", result)
+    except Exception as exc:
+        print("Telegram command menu registration error:", exc)
+
 def get_unrealized_pnl(position, market_price):
     entry = float(position["entry_price"])
     size = float(position["size_value"])
@@ -895,6 +936,7 @@ def migrate_legacy_state():
 
 
 def main():
+    register_telegram_commands()
     migrate_legacy_state()
     print("F&G Paper Trading Bot started")
     send_telegram(
