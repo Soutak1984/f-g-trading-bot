@@ -590,6 +590,42 @@ def process_immediate_start_trade():
         f"F&G change: {fg_change:+.2f}. This signal is provisional until the 6-hour bucket closes."
     )
 
+def get_current_fg_momentum():
+    """
+    Compare the latest two F&G readings from the existing F&G API.
+    Returns (trend, previous_value, current_value), where trend is
+    FALLING, RISING, or FLAT. None means the API data is unavailable.
+    """
+    try:
+        response = session.get(API_URL, timeout=20)
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list) or len(rows) < 2:
+            return None
+
+        valid_rows = [
+            row for row in rows
+            if row.get("interval_end_time") and row.get("close_actual_value") is not None
+        ]
+        valid_rows.sort(key=lambda row: row["interval_end_time"])
+        if len(valid_rows) < 2:
+            return None
+
+        previous_value = float(valid_rows[-2]["close_actual_value"])
+        current_value = float(valid_rows[-1]["close_actual_value"])
+        if current_value < previous_value:
+            trend = "FALLING"
+        elif current_value > previous_value:
+            trend = "RISING"
+        else:
+            trend = "FLAT"
+        return trend, previous_value, current_value
+
+    except Exception as exc:
+        print("F&G momentum fetch error:", exc)
+        return None
+
+
 def get_btc_price():
     """Fetch BTC/USD only from the configured CoinGecko source."""
     try:
@@ -713,25 +749,52 @@ def check_open_position(price=None):
         price = get_btc_price()
     if price is None:
         return
+
     direction = pos["direction"]
     leverage = float(pos.get("leverage", 1.0))
     entry = float(pos["entry_price"])
+
     if state.get("trailing_enabled", True):
-        activation = float(state.get("trailing_activation_pct", 0.5)) / 100.0
-        distance = float(state.get("trailing_distance_pct", 0.3)) / 100.0
-        if direction == "LONG":
-            pos["peak_price"] = max(float(pos.get("peak_price", entry)), price)
-            roi = ((price - entry) / entry) * leverage
-            if roi >= activation:
-                pos["trailing_active"] = True
-                pos["sl_price"] = max(float(pos["sl_price"]), float(pos["peak_price"]) * (1 - distance / leverage))
+        # Trailing activation and stop updates are permitted only while the
+        # latest F&G reading is lower than the immediately preceding reading.
+        # Rising/flat/unavailable F&G pauses trailing; it never loosens an
+        # already-established stop. The original SL and TP remain active.
+        momentum = get_current_fg_momentum()
+        if momentum is not None:
+            fg_trend, previous_fg, current_fg = momentum
+            pos["trailing_fg_trend"] = fg_trend
+            pos["trailing_fg_previous"] = previous_fg
+            pos["trailing_fg_current"] = current_fg
         else:
-            pos["trough_price"] = min(float(pos.get("trough_price", entry)), price)
-            roi = ((entry - price) / entry) * leverage
-            if roi >= activation:
-                pos["trailing_active"] = True
-                pos["sl_price"] = min(float(pos["sl_price"]), float(pos["trough_price"]) * (1 + distance / leverage))
+            fg_trend = "UNAVAILABLE"
+            pos["trailing_fg_trend"] = fg_trend
+
+        if fg_trend == "FALLING":
+            activation = float(state.get("trailing_activation_pct", 0.5)) / 100.0
+            distance = float(state.get("trailing_distance_pct", 0.3)) / 100.0
+
+            if direction == "LONG":
+                pos["peak_price"] = max(float(pos.get("peak_price", entry)), price)
+                roi = ((price - entry) / entry) * leverage
+                if roi >= activation:
+                    pos["trailing_active"] = True
+                    pos["sl_price"] = max(
+                        float(pos["sl_price"]),
+                        float(pos["peak_price"]) * (1 - distance / leverage)
+                    )
+            else:
+                pos["trough_price"] = min(float(pos.get("trough_price", entry)), price)
+                roi = ((entry - price) / entry) * leverage
+                if roi >= activation:
+                    pos["trailing_active"] = True
+                    pos["sl_price"] = min(
+                        float(pos["sl_price"]),
+                        float(pos["trough_price"]) * (1 + distance / leverage)
+                    )
         save_state()
+
+    # Fixed SL/TP and any already-established trailing SL remain active
+    # regardless of the current F&G trend.
     sl = float(pos["sl_price"])
     tp = float(pos["tp_price"])
     hit_sl = (direction == "LONG" and price <= sl) or (direction == "SHORT" and price >= sl)
