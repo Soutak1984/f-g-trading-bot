@@ -52,10 +52,11 @@ PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_curren
 # after the market crosses the level. This is not tick-by-tick execution.
 PRICE_CHECK_SECONDS = 60
 MAIN_LOOP_SECONDS = 5
-SIGNAL_THRESHOLD = 0.05
+DEFAULT_SIGNAL_THRESHOLD = 0.05
 
 DEFAULTS = {
     "capital": 100000.0,
+    "signal_threshold": DEFAULT_SIGNAL_THRESHOLD,
     "trade_pct": 100.0,
     "leverage": 1.0,
     "sl_pct": 0.1,
@@ -133,6 +134,7 @@ def register_telegram_commands():
         {"command": "exit", "description": "Close the open position at market"},
         {"command": "summary", "description": "Show complete trading summary"},
         {"command": "set_sl", "description": "Set stop loss percentage"},
+        {"command": "set_threshold", "description": "Set minimum absolute F&G entry change"},
         {"command": "set_tp", "description": "Set take profit percentage"},
         {"command": "set_size", "description": "Set trade size percentage"},
         {"command": "set_leverage", "description": "Set leverage for new positions"},
@@ -283,6 +285,7 @@ def handle_telegram_command(text):
                 f"Trade size: {state['trade_pct']}% of capital\n"
                 f"Leverage: {state.get('leverage', 1.0):g}x (new positions)\n"
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
+                f"Entry F&G threshold: ±{float(state.get('signal_threshold', DEFAULT_SIGNAL_THRESHOLD)):.2f}\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
                 f"Trailing: {'ON' if state.get('trailing_enabled', True) else 'OFF'} | F&G falling only | Distance: {state.get('trailing_distance_pct', 0.3)}% ROI\n"
@@ -322,7 +325,7 @@ def handle_telegram_command(text):
         send_telegram(msg)
 
     elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital",
-                 "/set_trail_distance", "/set_brokerage") and len(parts) > 1:
+                 "/set_trail_distance", "/set_brokerage", "/set_threshold") and len(parts) > 1:
         try:
             value = float(parts[1])
             if cmd == "/set_sl":
@@ -355,6 +358,11 @@ def handle_telegram_command(text):
                     raise ValueError("Leverage must be between 1x and 125x")
                 state["leverage"] = value
                 label = f"Leverage set to {value:g}x for new positions (existing position unchanged)"
+            elif cmd == "/set_threshold":
+                if not 0 < value <= 100:
+                    raise ValueError("F&G threshold must be greater than 0 and at most 100")
+                state["signal_threshold"] = value
+                label = f"F&G entry threshold set to ±{value:.2f}. Applies to scheduled 6-hour and /start entries."
             else:
                 if value <= 0:
                     raise ValueError("Capital must be greater than zero")
@@ -429,6 +437,7 @@ def handle_telegram_command(text):
             "/status - current BTC price, current F&G change, position and unrealized P&amp;L\n"            "/exit - manually close the current open position at market price\n"
             "/summary - complete closed-trade statistics and trade history\n"
             "/set_sl 0.2 - set stop loss % of position\n"
+            "/set_threshold 1.5 - set minimum absolute F&G change for all entries\n"
             "/set_tp 5 - set take profit % of position\n"
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
@@ -532,8 +541,9 @@ def format_current_fg_status(signal):
     if signal is None:
         return "Unavailable"
     _, change = signal
-    if abs(change) < SIGNAL_THRESHOLD:
-        return f"{change:+.2f} (below {SIGNAL_THRESHOLD:.2f} threshold)"
+    threshold = float(state.get("signal_threshold", DEFAULT_SIGNAL_THRESHOLD))
+    if abs(change) < threshold:
+        return f"{change:+.2f} (below ±{threshold:.2f} entry threshold)"
     direction = "LONG bias" if change > 0 else "SHORT bias"
     return f"{change:+.2f} ({direction})"
 
@@ -605,10 +615,11 @@ def process_immediate_start_trade():
     state["last_processed_cycle"] = cycle_key
     save_state()
 
-    if abs(fg_change) < SIGNAL_THRESHOLD:
+    threshold = float(state.get("signal_threshold", DEFAULT_SIGNAL_THRESHOLD))
+    if abs(fg_change) < threshold:
         send_telegram(
             f"Bot enabled. Current 6-hour F&G change is {fg_change:+.2f}, "
-            f"below the {SIGNAL_THRESHOLD:.2f} threshold. No immediate trade opened; "
+            f"below the ±{threshold:.2f} threshold. No immediate trade opened; "
             "the bot will keep monitoring."
         )
         return
@@ -862,7 +873,8 @@ def process_new_completed_cycle():
     state["last_fg_change"] = fg_change
     state["last_check"] = datetime.now(timezone.utc).isoformat()
 
-    valid_signal = abs(fg_change) >= SIGNAL_THRESHOLD
+    threshold = float(state.get("signal_threshold", DEFAULT_SIGNAL_THRESHOLD))
+    valid_signal = abs(fg_change) >= threshold
     new_direction = ("SHORT" if fg_change < 0 else "LONG") if valid_signal else None
     existing = state.get("position")
     carry_enabled = bool(state.get("carry_forward_same_direction", False))
@@ -909,7 +921,7 @@ def process_new_completed_cycle():
             save_state()
         send_telegram(
             f"Completed cycle {format_ist(cycle_key)}: F&amp;G change {fg_change:+.2f} "
-            f"is below threshold {SIGNAL_THRESHOLD:.2f}; no trade opened."
+            f"is below threshold ±{threshold:.2f}; no trade opened."
         )
         return
 
