@@ -373,6 +373,9 @@ def handle_telegram_command(text):
         except ValueError as exc:
             send_telegram(f"Invalid value: {exc}")
 
+    elif cmd == "/set_threshold":
+        send_telegram("Usage: /set_threshold 1.5 — set the minimum absolute F&G entry change (greater than 0 and at most 100).")
+
     elif cmd == "/start":
         with state_lock:
             state["enabled"] = True
