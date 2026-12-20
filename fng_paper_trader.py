@@ -52,7 +52,7 @@ PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_curren
 # after the market crosses the level. This is not tick-by-tick execution.
 PRICE_CHECK_SECONDS = 60
 MAIN_LOOP_SECONDS = 10
-SIGNAL_THRESHOLD = 0.05
+DEFAULT_SIGNAL_THRESHOLD = 0.05
 
 DEFAULTS = {
     "capital": 100000.0,
@@ -60,6 +60,7 @@ DEFAULTS = {
     "leverage": 1.0,
     "sl_pct": 0.1,
     "tp_pct": 4.0,
+    "signal_threshold": DEFAULT_SIGNAL_THRESHOLD,
     "enabled": True,
     "carry_forward_same_direction": False,
     "last_fg_change": None,
@@ -231,6 +232,7 @@ def handle_telegram_command(text):
                 f"Trade size: {state['trade_pct']}% of capital\n"
                 f"Leverage: {state.get('leverage', 1.0):g}x (new positions)\n"
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
+                f"Entry F&amp;G threshold: ±{float(state.get('signal_threshold', DEFAULT_SIGNAL_THRESHOLD)):.2f}\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
                 f"Current 6-hour F&amp;G change: {f'{current_fg[1]:+.2f}' if current_fg is not None else 'Unavailable'}\n"
@@ -267,7 +269,7 @@ def handle_telegram_command(text):
                 msg += "\nNo open position"
         send_telegram(msg)
 
-    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital") and len(parts) > 1:
+    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital", "/set_threshold") and len(parts) > 1:
         try:
             value = float(parts[1])
             if cmd == "/set_sl":
@@ -285,6 +287,11 @@ def handle_telegram_command(text):
                     raise ValueError("Trade size must be greater than 0 and at most 100")
                 state["trade_pct"] = value
                 label = f"Trade size set to {value}% of capital"
+            elif cmd == "/set_threshold":
+                if not 0 < value <= 100:
+                    raise ValueError("F&G threshold must be greater than 0 and at most 100")
+                state["signal_threshold"] = value
+                label = f"Entry F&G threshold set to ±{value:.2f}. Applies to scheduled and manual entries."
             elif cmd == "/set_leverage":
                 if not 1 <= value <= 125:
                     raise ValueError("Leverage must be between 1x and 125x")
@@ -319,10 +326,11 @@ def handle_telegram_command(text):
             return
 
         bucket_key, fg_change = latest
-        if abs(fg_change) < SIGNAL_THRESHOLD:
+        threshold = float(state.get("signal_threshold", DEFAULT_SIGNAL_THRESHOLD))
+        if abs(fg_change) < threshold:
             send_telegram(
                 f"Manual trade skipped. Current 6-hour F&amp;G change: {fg_change:+.2f}; "
-                f"required threshold: ±{SIGNAL_THRESHOLD:.2f}."
+                f"required threshold: ±{threshold:.2f}."
             )
             return
 
@@ -415,6 +423,7 @@ def handle_telegram_command(text):
             "/set_tp 5 - set take profit % of position\n"
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
+            "/set_threshold 1.5 - set minimum absolute F&G change for entries\n"
             "/capital 200000 - set capital\n"
             "/trade_now - immediately evaluate current forming 6-hour F&G bucket and enter if signal qualifies\n"
             "/start - enable scheduled and manual new trades\n"
@@ -683,7 +692,8 @@ def process_new_completed_cycle():
     state["last_fg_change"] = fg_change
     state["last_check"] = datetime.now(timezone.utc).isoformat()
 
-    valid_signal = abs(fg_change) >= SIGNAL_THRESHOLD
+    threshold = float(state.get("signal_threshold", DEFAULT_SIGNAL_THRESHOLD))
+    valid_signal = abs(fg_change) >= threshold
     new_direction = ("SHORT" if fg_change < 0 else "LONG") if valid_signal else None
     existing = state.get("position")
     carry_enabled = bool(state.get("carry_forward_same_direction", False))
@@ -730,7 +740,7 @@ def process_new_completed_cycle():
             save_state()
         send_telegram(
             f"Completed cycle {format_ist(cycle_key)}: F&amp;G change {fg_change:+.2f} "
-            f"is below threshold {SIGNAL_THRESHOLD:.2f}; no trade opened."
+            f"is below threshold {threshold:.2f}; no trade opened."
         )
         return
 
