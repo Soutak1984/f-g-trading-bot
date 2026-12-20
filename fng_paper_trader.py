@@ -222,6 +222,7 @@ def handle_telegram_command(text):
 
     elif cmd == "/status":
         price = get_btc_price()
+        current_fg = get_current_forming_fg_bucket()
         with state_lock:
             pos = state.get("position")
             msg = (
@@ -232,7 +233,8 @@ def handle_telegram_command(text):
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
-                f"Last F&amp;G change: {state.get('last_fg_change')}\n"
+                f"Current 6-hour F&amp;G change: {f'{current_fg[1]:+.2f}' if current_fg is not None else 'Unavailable'}\n"
+                f"F&amp;G signal: {('LONG' if current_fg[1] > 0 else 'SHORT' if current_fg[1] < 0 else 'FLAT') if current_fg is not None else 'Unavailable'}\n"
                 f"Last processed cycle: {format_ist(state.get('last_processed_cycle')) if state.get('last_processed_cycle') else 'Not yet'}\n"
                 f"Current BTC price: {'$' + format(price, ',.2f') if price is not None else 'Unavailable'}\n"
             )
