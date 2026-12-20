@@ -339,8 +339,17 @@ def handle_telegram_command(text):
             state["last_fg_change"] = fg_change
             state["last_check"] = datetime.now(timezone.utc).isoformat()
 
+        # Mark the latest already-completed scheduled bucket as handled.
+        # Otherwise the scheduler may immediately close this manual position
+        # while processing that older completed bucket.
+        completed = get_latest_completed_fg_bucket()
+        if completed is None:
+            send_telegram("Manual trade cancelled: latest completed 6-hour F&amp;G bucket could not be confirmed.")
+            return
+        completed_cycle_key, _ = completed
+
         execution_key = datetime.now(timezone.utc).isoformat()
-        open_trade(direction, market_price, execution_key)
+        open_trade(direction, market_price, execution_key, processed_cycle_key=completed_cycle_key)
         send_telegram(
             f"Manual on-demand entry executed using the forming 6-hour bucket "
             f"starting {format_ist(bucket_key)}. F&amp;G change: {fg_change:+.2f}."
@@ -545,7 +554,7 @@ def get_btc_price():
 
 
 # ==================== TRADING LOGIC ====================
-def open_trade(direction, entry_price, cycle_key):
+def open_trade(direction, entry_price, cycle_key, processed_cycle_key=None):
     with state_lock:
         size_value = state["capital"] * (state["trade_pct"] / 100.0)  # invested margin
         leverage = float(state.get("leverage", 1.0))
@@ -561,7 +570,7 @@ def open_trade(direction, entry_price, cycle_key):
             sl_price = entry_price * (1.0 + sl_fraction)
             tp_price = entry_price * (1.0 - tp_fraction)
 
-        state["last_processed_cycle"] = cycle_key
+        state["last_processed_cycle"] = processed_cycle_key or cycle_key
         state["position"] = {
             "direction": direction,
             "entry_price": entry_price,
