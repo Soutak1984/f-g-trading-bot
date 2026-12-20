@@ -298,6 +298,52 @@ def handle_telegram_command(text):
         except ValueError as exc:
             send_telegram(f"Invalid value: {exc}")
 
+    elif cmd == "/trade_now":
+        # Manual entry evaluates the currently forming UTC 6-hour bucket.
+        # A unique execution key ensures the scheduled boundary is still processed.
+        with state_lock:
+            enabled = bool(state.get("enabled", False))
+            has_position = state.get("position") is not None
+        if not enabled:
+            send_telegram("Manual trade not opened: bot is disabled. Use /start first.")
+            return
+        if has_position:
+            send_telegram("Manual trade not opened: a position is already open. Use /exit to close it first.")
+            return
+
+        latest = get_current_forming_fg_bucket()
+        if latest is None:
+            send_telegram("Manual trade not opened: current 6-hour F&G data is unavailable.")
+            return
+
+        bucket_key, fg_change = latest
+        if abs(fg_change) < SIGNAL_THRESHOLD:
+            send_telegram(
+                f"Manual trade skipped. Current 6-hour F&amp;G change: {fg_change:+.2f}; "
+                f"required threshold: ±{SIGNAL_THRESHOLD:.2f}."
+            )
+            return
+
+        market_price = get_btc_price()
+        if market_price is None:
+            send_telegram("Manual trade not opened: BTC price is unavailable. Please try again.")
+            return
+
+        direction = "SHORT" if fg_change < 0 else "LONG"
+        with state_lock:
+            if state.get("position") is not None:
+                send_telegram("Manual trade cancelled: a position was opened while data was being fetched.")
+                return
+            state["last_fg_change"] = fg_change
+            state["last_check"] = datetime.now(timezone.utc).isoformat()
+
+        execution_key = datetime.now(timezone.utc).isoformat()
+        open_trade(direction, market_price, execution_key)
+        send_telegram(
+            f"Manual on-demand entry executed using the forming 6-hour bucket "
+            f"starting {format_ist(bucket_key)}. F&amp;G change: {fg_change:+.2f}."
+        )
+
     elif cmd == "/start":
         state["enabled"] = True
         save_state()
@@ -359,7 +405,8 @@ def handle_telegram_command(text):
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
             "/capital 200000 - set capital\n"
-            "/start - enable new trades\n"
+            "/trade_now - immediately evaluate current forming 6-hour F&G bucket and enter if signal qualifies\n"
+            "/start - enable scheduled and manual new trades\n"
             "/stop - disable new trades (position monitoring continues)\n"
             "/carry on - carry a position forward when the next signal has the same direction\n"
             "/carry off - close at every 6-hour boundary (default)\n"
@@ -445,6 +492,43 @@ def get_latest_completed_fg_bucket():
 
     except Exception as exc:
         print("F&G fetch error:", exc)
+        return None
+
+
+def get_current_forming_fg_bucket():
+    """
+    Return (current_bucket_start, F&G change) for the currently forming UTC
+    6-hour bucket. Scheduled entries continue to use completed buckets only.
+    """
+    try:
+        response = session.get(API_URL, timeout=20)
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        bucket_start = current_utc_bucket_start()
+        bucket_rows = []
+        for row in rows:
+            timestamp = row.get("interval_end_time")
+            if not timestamp:
+                continue
+            dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(timezone.utc)
+            row_bucket_hour = (dt.hour // 6) * 6
+            row_bucket = dt.replace(hour=row_bucket_hour, minute=0, second=0, microsecond=0)
+            if row_bucket == bucket_start:
+                bucket_rows.append(row)
+
+        if not bucket_rows:
+            return None
+
+        bucket_rows.sort(key=lambda row: row["interval_end_time"])
+        fg_open = float(bucket_rows[0]["open_actual_value"])
+        fg_latest = float(bucket_rows[-1]["close_actual_value"])
+        return bucket_start.isoformat(), fg_latest - fg_open
+
+    except Exception as exc:
+        print("Current forming F&G fetch error:", exc)
         return None
 
 
