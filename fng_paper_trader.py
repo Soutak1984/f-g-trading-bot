@@ -61,6 +61,7 @@ DEFAULTS = {
     "sl_pct": 0.1,
     "tp_pct": 4.0,
     "signal_threshold": DEFAULT_SIGNAL_THRESHOLD,
+    "brokerage_pct": 0.0,
     "enabled": True,
     "carry_forward_same_direction": False,
     "last_fg_change": None,
@@ -233,6 +234,7 @@ def handle_telegram_command(text):
                 f"Leverage: {state.get('leverage', 1.0):g}x (new positions)\n"
                 f"SL: {state['sl_pct']}% | TP: {state['tp_pct']}%\n"
                 f"Entry F&amp;G threshold: ±{float(state.get('signal_threshold', DEFAULT_SIGNAL_THRESHOLD)):.2f}\n"
+                f"Brokerage: {float(state.get('brokerage_pct', 0.0)):.4f}% of notional (one-time)\n"
                 f"Enabled: {'Yes' if state['enabled'] else 'No'}\n"
                 f"Carry forward: {'ON' if state.get('carry_forward_same_direction', False) else 'OFF'}\n"
                 f"Current 6-hour F&amp;G change: {f'{current_fg[1]:+.2f}' if current_fg is not None else 'Unavailable'}\n"
@@ -269,7 +271,7 @@ def handle_telegram_command(text):
                 msg += "\nNo open position"
         send_telegram(msg)
 
-    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital", "/set_threshold") and len(parts) > 1:
+    elif cmd in ("/set_sl", "/set_tp", "/set_size", "/set_leverage", "/capital", "/set_threshold", "/set_brokerage") and len(parts) > 1:
         try:
             value = float(parts[1])
             if cmd == "/set_sl":
@@ -292,6 +294,11 @@ def handle_telegram_command(text):
                     raise ValueError("F&G threshold must be greater than 0 and at most 100")
                 state["signal_threshold"] = value
                 label = f"Entry F&G threshold set to ±{value:.2f}. Applies to scheduled and manual entries."
+            elif cmd == "/set_brokerage":
+                if not 0 <= value <= 100:
+                    raise ValueError("Brokerage must be between 0 and 100 percent")
+                state["brokerage_pct"] = value
+                label = f"Brokerage set to {value:.4f}% of notional value, deducted once per trade at close."
             elif cmd == "/set_leverage":
                 if not 1 <= value <= 125:
                     raise ValueError("Leverage must be between 1x and 125x")
@@ -424,6 +431,7 @@ def handle_telegram_command(text):
             "/set_size 50 - set invested margin % of capital\n"
             "/set_leverage 10 - set leverage (1x to 125x) for new positions\n"
             "/set_threshold 1.5 - set minimum absolute F&G change for entries\n"
+            "/set_brokerage 0.05 - one-time brokerage % of notional per trade\n"
             "/capital 200000 - set capital\n"
             "/trade_now - immediately evaluate current forming 6-hour F&G bucket and enter if signal qualifies\n"
             "/start - enable scheduled and manual new trades\n"
@@ -586,6 +594,7 @@ def open_trade(direction, entry_price, cycle_key, processed_cycle_key=None):
             "size_value": size_value,
             "leverage": leverage,
             "notional_value": notional_value,
+            "brokerage_pct": float(state.get("brokerage_pct", 0.0)),
             "sl_price": sl_price,
             "tp_price": tp_price,
             "opened_at": datetime.now(timezone.utc).isoformat(),
@@ -620,13 +629,20 @@ def close_trade(reason, exit_price):
         else:
             trade_return = (entry - exit_price) / entry
 
-        pnl = size * leverage * trade_return
+        gross_pnl = size * leverage * trade_return
+        notional_value = float(pos.get("notional_value", size * leverage))
+        brokerage_pct = float(pos.get("brokerage_pct", state.get("brokerage_pct", 0.0)))
+        brokerage_fee = notional_value * brokerage_pct / 100.0
+        pnl = gross_pnl - brokerage_fee
         state["capital"] += pnl
         state["position"] = None
         state["equity_history"].append({
             "time": datetime.now(timezone.utc).isoformat(),
             "capital": state["capital"],
             "pnl": pnl,
+            "gross_pnl": gross_pnl,
+            "brokerage_fee": brokerage_fee,
+            "brokerage_pct": brokerage_pct,
             "reason": reason,
             "direction": direction,
             "entry_price": entry,
@@ -639,7 +655,9 @@ def close_trade(reason, exit_price):
     send_telegram(
         f"<b>Closed {direction} ({reason})</b>\n"
         f"Entry: ${entry:,.2f} → Exit: ${exit_price:,.2f}\n"
-        f"PnL: {pnl:+,.2f}\n"
+        f"Gross P&amp;L: {gross_pnl:+,.2f}\n"
+        f"Brokerage ({brokerage_pct:.4f}% of notional, one-time): -{brokerage_fee:,.2f}\n"
+        f"Net P&amp;L: {pnl:+,.2f}\n"
         f"New capital: {new_capital:,.2f}\n"
         f"Closed: {datetime.now(IST).strftime('%d-%m-%Y %I:%M:%S %p IST')}"
     )
